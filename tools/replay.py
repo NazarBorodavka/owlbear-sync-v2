@@ -111,7 +111,8 @@ def homomorphic_view(gray, px_per_mm, geom):
 
 
 def replay(video, calibration_dir, n_ids=6, limit=None, annotate=None,
-           rescan_hz=0.0, progress=True, annotate_highpass=None):
+           rescan_hz=0.0, progress=True, annotate_highpass=None,
+           motion_track=False):
     import cv2
 
     geom = RingGeometry()
@@ -128,7 +129,8 @@ def replay(video, calibration_dir, n_ids=6, limit=None, annotate=None,
             "there is no scale to measure positions against. Run the "
             "play-area step in the dashboard against a frame from this "
             "same camera position first.")
-    pipe = session.build_pipeline(rescan_hz=rescan_hz)
+    pipe = session.build_pipeline(rescan_hz=rescan_hz,
+                                  motion_track=motion_track)
 
     cap, src_fps, n_frames = _open(video)
     if limit:
@@ -199,10 +201,24 @@ def replay(video, calibration_dir, n_ids=6, limit=None, annotate=None,
                 x, y = int(px_), int(py_)
                 r = int(geom.r_out * pipe.px_per_mm)
                 named = t.marker_id is not None
-                # green = decoded and measured, amber = coasting,
-                # red = reported but never decoded (a phantom)
-                col = (0, 200, 0) if named and t.misses == 0 else \
-                      (0, 180, 230) if named else (0, 0, 230)
+                # green  = decoded and measured this frame
+                # yellow = ring measured, identity carried forward
+                #          (motion tracking; --motion-track only). Drawn
+                #          apart from green on purpose: the position is
+                #          real but the code was not read, and the whole
+                #          question about this feature is whether those
+                #          frames land where they should.
+                # amber  = coasting, nothing measured
+                # red    = reported but never decoded (a phantom)
+                ring_only = bool(getattr(t, "id_stale", False))
+                if not named:
+                    col = (0, 0, 230)
+                elif t.misses != 0:
+                    col = (0, 180, 230)
+                elif ring_only:
+                    col = (0, 230, 230)
+                else:
+                    col = (0, 200, 0)
                 # Identical overlay on both renders: the two videos differ
                 # ONLY in the underlying image, so anything that looks
                 # different between them is the filtering, not the tracking.
@@ -349,7 +365,8 @@ def main():
                     help="stop after N frames")
     ap.add_argument("--annotate", default=None,
                     help="write an overlaid video for eyeballing (green=tracked, "
-                         "amber=coasting, red=phantom)")
+                         "yellow=ring-only identity, amber=coasting, "
+                         "red=phantom)")
     ap.add_argument("--annotate-highpass", default=None,
                     help="write a SECOND overlaid video showing the "
                          "illumination-rejected view (see homomorphic_view: "
@@ -357,6 +374,13 @@ def main():
                          "high-pass, for comparing against --annotate)")
     ap.add_argument("--json", dest="json_out", default=None)
     ap.add_argument("--target-fps", type=float, default=15.0)
+    ap.add_argument("--motion-track", action="store_true",
+                    help="track a moving token from its detected ring even "
+                         "when its code cannot be read, carrying the "
+                         "identity it already has (Tracker.motion_track). "
+                         "Off by default, matching the shipped default, so "
+                         "an annotated run shows what the product actually "
+                         "does unless this is asked for explicitly.")
     ap.add_argument("--expect-tokens", type=int, default=None,
                     help="how many tokens are actually in the recording, so "
                          "missing ones are reported as a failure")
@@ -365,7 +389,8 @@ def main():
     print(f"Replaying {args.video} ...")
     r = replay(args.video, args.calibration, n_ids=args.n_ids,
                limit=args.limit, annotate=args.annotate,
-               annotate_highpass=args.annotate_highpass)
+               annotate_highpass=args.annotate_highpass,
+               motion_track=args.motion_track)
 
     print(f"\n{r['frames']} frames at {r['source_fps']}fps source, "
           f"{r['px_per_mm']}px/mm")
