@@ -61,6 +61,13 @@ def create_app(data_dir=None, users=None):
         os.environ.get("TRACKER_USER", "admin"):
         os.environ.get("TRACKER_PASSWORD", "admin")}
 
+    # Restore the motion-tracking setting before anything builds a
+    # pipeline, so an autostarting camera comes up with the operator's
+    # choice rather than the default and then silently changing.
+    saved_motion = app.settings.get("motion_track")
+    if saved_motion is not None:
+        app.runtime.motion_track = bool(saved_motion)
+
     _register_routes(app)
     _maybe_autostart_camera(app)
     return app
@@ -405,6 +412,35 @@ def _register_routes(app):
     # -----------------------------------------------------------------
     # Camera lifecycle
     # -----------------------------------------------------------------
+    @app.route("/api/tracking", methods=["GET"])
+    @auth.login_required
+    def get_tracking():
+        return jsonify({"motion_track": bool(app.runtime.motion_track)})
+
+    @app.route("/api/tracking", methods=["POST"])
+    @auth.login_required
+    def set_tracking():
+        """Toggles motion tracking -- whether a DETECTED but undecodable
+        ring may update a moving token's position, carrying the identity
+        it already has.
+
+        On (the default), a drag reports continuously. Off, every reported
+        position requires a positive decode of that token's own code,
+        which is stricter but reports a drag as a freeze followed by a
+        jump when it stops. See Tracker.motion_track.
+        """
+        data = request.json or {}
+        if "motion_track" not in data:
+            return jsonify({"error": "missing field: motion_track"}), 400
+        app.runtime.motion_track = bool(data["motion_track"])
+        app.settings.set("motion_track", app.runtime.motion_track)
+        # Rebuild only if there is something to rebuild; the setting is
+        # read at build time, so a pipeline that does not exist yet will
+        # pick it up when it is created.
+        if app.runtime.pipeline is not None:
+            app.runtime.rebuild_pipeline()
+        return jsonify({"motion_track": app.runtime.motion_track})
+
     @app.route("/api/camera/start", methods=["POST"])
     @auth.login_required
     def start_camera():

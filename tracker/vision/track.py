@@ -93,6 +93,30 @@ class Track:
         # search matters most. v1 hit this too and bolted on a
         # "last_seen_speed"; here it is part of the model from the start.
         self.last_speed = 0.0
+        # When this track's position was last set from a real detection,
+        # whether or not that detection identified itself. Distinct from
+        # last_confirm_t, which is when the CODE was last read. Motion
+        # tracking keeps the first fresh while the second goes stale.
+        self.last_meas_t = float(now)
+        # True when the most recent accepted position did not come with a
+        # positive decode of this track's own id -- the position is
+        # measured, the identity is inherited. Published so a consumer can
+        # tell the two apart.
+        self.id_stale = False
+        # Speed in px/s from OBSERVED displacement between accepted
+        # measurements, smoothed. Deliberately not the Kalman velocity:
+        # that estimate oscillates hard on a steady drag -- measured at
+        # 237, 5.8, 231, 12.7 px/s across four frames of a true 120 px/s
+        # motion -- because position is the only thing observed and the
+        # velocity term rings. It is fine for sizing a search radius,
+        # which is what it is used for elsewhere, but using it as a
+        # THRESHOLD made motion tracking flicker on and off frame to
+        # frame. A displacement quotient has no such dynamics.
+        self.obs_speed = 0.0
+        # Smoothed unit direction of observed travel, paired with
+        # obs_speed to give a dead-reckoned prediction that does not
+        # depend on the Kalman velocity term.
+        self.obs_dir = (0.0, 0.0)
 
     @property
     def pos(self):
@@ -192,6 +216,44 @@ class Track:
         self.state = self.state + K @ y
         self.P = (np.eye(4) - K @ H) @ self.P
 
+    def note_observed_motion(self, nx, ny, dt):
+        """Folds one accepted measurement into obs_speed. Must be called
+        BEFORE update(), which overwrites last_measured."""
+        if dt <= 0:
+            return
+        px, py = self.last_measured
+        dx, dy = nx - px, ny - py
+        dist = float(np.hypot(dx, dy))
+        inst = dist / dt
+        # Short memory: two frames of real movement should open the motion
+        # gate, and two frames of stillness should close it again.
+        self.obs_speed = 0.5 * self.obs_speed + 0.5 * inst
+        if dist > 1e-6:
+            ux, uy = dx / dist, dy / dist
+            ox, oy = self.obs_dir
+            # Smoothed in vector form, so a reversal cancels rather than
+            # averaging into a meaningless middle heading.
+            mx, my = 0.5 * ox + 0.5 * ux, 0.5 * oy + 0.5 * uy
+            n = float(np.hypot(mx, my))
+            self.obs_dir = (mx / n, my / n) if n > 1e-6 else (0.0, 0.0)
+
+    def dead_reckoned(self, dt):
+        """Where this token should be, from OBSERVED speed and heading
+        rather than the filter's velocity state.
+
+        The Kalman velocity term rings badly on a steady drag -- 237, 5.8,
+        231, 12.7 px/s across four frames of true 120 px/s motion --
+        because position is all that is ever measured. That is harmless
+        when sizing a search radius, but it cannot carry a tight
+        acceptance gate: predicting from it and demanding 10mm agreement
+        rejected every real frame. These two smoothed observables give a
+        stable prediction for exactly that purpose.
+        """
+        px, py = self.last_measured
+        ux, uy = self.obs_dir
+        step = self.obs_speed * dt
+        return (px + ux * step, py + uy * step)
+
     def gate_radius(self, base_px):
         """How far from the prediction a detection may be and still count
         as the same token for GEOMETRIC (identity-blind) association.
@@ -287,7 +349,9 @@ class Tracker:
                  uncorroborated_min_margin=0.25,
                  predict_publish_s=0.25,
                  still_hold_s=20.0, still_tol_mm=4.0,
-                 max_step_dt=0.25):
+                 max_step_dt=0.25,
+                 motion_track=False, motion_min_speed_mm_s=15.0,
+                 motion_max_offset_mm=10.0):
         self.geom = geom
         self.px_per_mm = px_per_mm
         self.base_px = geom.r_out * px_per_mm
@@ -412,6 +476,51 @@ class Tracker:
         # ever run, so it never clamps a healthy frame, and it caps the
         # damage when the host stalls.
         self.max_step_dt = max_step_dt
+        # Motion tracking: accept a DETECTED but undecodable ring as a
+        # position update while the token is demonstrably moving, carrying
+        # the identity it already has.
+        #
+        # Without this, a moving token whose code is not read in a given
+        # frame is a total miss: its position is not updated, its evidence
+        # decays, and it stops being published -- so a drag is reported as
+        # a freeze followed by a jump when it stops. The ring itself is
+        # not the problem; measured against ground truth it is found 100%
+        # of the time from 0 to 900mm/s at every exposure tested. It was
+        # being found and then discarded for lack of a code.
+        #
+        # This is NOT the old "any nearby blob moves the track" rule that
+        # had to be removed for dragging tokens onto hands. Two things
+        # make it safe. The candidate has already passed the geometric
+        # gate centred on the PREDICTION (~57mm at the calibrated scale,
+        # against tokens that sit >100mm apart), and it is accepted only
+        # while last_speed shows the token already moving -- so for a
+        # stationary token this path never engages at all and the
+        # behaviour is unchanged, which is what keeps a hand reaching in
+        # next to a still token from capturing it.
+        #
+        # The cost is real and worth stating: through a drag, identity
+        # rides on continuity rather than on a fresh read. Two tokens
+        # crossing while neither decodes could swap, and would correct
+        # themselves when they stop and decode again. Set motion_track
+        # False to require a positive decode for every reported position.
+        self.motion_track = motion_track
+        self.motion_min_speed_px_s = motion_min_speed_mm_s * px_per_mm
+        # How far from the PREDICTION an unread ring may sit and still be
+        # accepted as this token. Much tighter than gate_radius, which is
+        # deliberately generous (up to 5x base_px) because it feeds the
+        # identity-gated association that still has a decode to confirm
+        # it. Nothing confirms this one, so proximity is all there is and
+        # it has to mean something.
+        #
+        # Set from the first attempt at this, which used gate_radius and
+        # produced 19 wrong-id reports in the moving-sequence test where
+        # there had been none: with a ~95mm catchment and no decode, a
+        # track reaching across a hand or the token-sized clutter disc
+        # captured it and reported that as its own position. A well
+        # tracked token is predicted to within a few mm, so 10mm admits
+        # the real case while leaving nothing like enough reach to grab a
+        # neighbouring object.
+        self.motion_max_offset_px = motion_max_offset_mm * px_per_mm
         # Bounds a real, measured leak: a collision loser keeps being
         # tracked (by design -- it may yet earn its OWN identity if it is
         # a genuine second token, see _resolve_collisions), and a track
@@ -543,11 +652,14 @@ class Tracker:
                 # prediction at publish time instead.
                 owns_it = (t.marker_id is None or mid == t.marker_id)
                 if owns_it:
+                    t.note_observed_motion(d["x"], d["y"], dt)
                     t.update(d["x"], d["y"])
                     t.px_per_mm = d.get("px_per_mm", t.px_per_mm)
                     t.hits += 1
                     t.misses = 0
                     t.note_seen(now)
+                    t.last_meas_t = now
+                    t.id_stale = not (mid is not None and mid == t.marker_id)
                     if mid is not None and mid == t.marker_id:
                         t.last_confirm_t = now
                         t.last_confirm_pos = (float(d["x"]), float(d["y"]))
@@ -569,6 +681,22 @@ class Tracker:
                         dy = d["y"] - t.last_confirm_pos[1]
                         same_place = (float(np.hypot(dx, dy))
                                       <= self.still_tol_mm * t.px_per_mm)
+                    # Moving, ring detected, code unread. The position
+                    # is a genuine measurement; only the identity is
+                    # inherited. Gated on the token already moving, so a
+                    # stationary track never takes this path.
+                    moving = (
+                        mid is None
+                        and not same_place
+                        and self.motion_track
+                        and t.marker_id is not None
+                        and t.published_id is not None
+                        and t.obs_speed >= self.motion_min_speed_px_s
+                        and float(np.hypot(
+                            d["x"] - t.dead_reckoned(dt)[0],
+                            d["y"] - t.dead_reckoned(dt)[1]))
+                        <= self.motion_max_offset_px
+                    )
                     if same_place:
                         # An undecodable blob sitting within millimetres of
                         # where this token's id was last CONFIRMED is
@@ -591,6 +719,23 @@ class Tracker:
                         t.misses = 0
                         t.note_seen(now)
                         t.last_blob_t = now
+                        t.last_meas_t = now
+                        t.id_stale = True
+                    elif moving:
+                        # Position accepted, identity NOT reinforced:
+                        # last_confirm_t and the evidence weight both stay
+                        # untouched below, so an unread frame can keep a
+                        # token moving but can never make the system more
+                        # confident about which token it is.
+                        t.note_observed_motion(d["x"], d["y"], dt)
+                        t.update(d["x"], d["y"])
+                        t.px_per_mm = d.get("px_per_mm", t.px_per_mm)
+                        t.misses = 0
+                        t.note_seen(now)
+                        t.last_blob_t = now
+                        t.last_meas_t = now
+                        t.id_stale = True
+                        t.still_unbroken = False
                     else:
                         t.still_unbroken = False
                         t.misses += 1
@@ -605,6 +750,11 @@ class Tracker:
                     # ~1.5s, marker_id reverts to None, and the token
                     # disappears for a reason that has nothing to do with
                     # whether it is still there.
+                    # Decay still applies while moving: a drag that goes
+                    # unread for long enough SHOULD eventually lose its
+                    # identity rather than coast on it indefinitely. Only
+                    # the stationary still-hold freezes it, because there
+                    # the token is provably not going anywhere.
                     t.add_evidence(None, 0.0, 1.0 if same_place else decay, now)
             else:
                 t.still_unbroken = False
@@ -728,6 +878,17 @@ class Tracker:
             # (something IS being found here right now, not a memory) and
             # that it has not drifted from where the id was last
             # confirmed.
+            # Motion-hold: the ring is still being MEASURED every frame
+            # and the token is moving, so the position is current even
+            # though the code has not been read within predict_publish_s.
+            # Without this branch the motion tracking above would update a
+            # position that then went unpublished, which is the freeze it
+            # exists to remove.
+            if (self.motion_track and t.misses == 0
+                    and (now - t.last_meas_t) <= max(self.predict_publish_s,
+                                                     1.5 * dt)
+                    and t.obs_speed >= self.motion_min_speed_px_s):
+                return True
             if (age <= self.still_hold_s and t.still_unbroken
                     and (now - t.last_blob_t) <= 1.5 * dt):
                 dx = t.pos[0] - t.last_confirm_pos[0]

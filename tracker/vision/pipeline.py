@@ -205,8 +205,17 @@ class Pipeline:
                 "track": t.key,
                 "age_s": t.last_seen - t.created,
                 # True when this position is predicted rather than read,
-                # so a consumer can tell the two apart.
+                # so a consumer can tell the two apart. A consumer that
+                # only acts on real measurements should gate on this.
                 "coasting": t.misses > 0,
+                # Whether the CODE was read for this position, as opposed
+                # to the ring being measured and the identity inherited
+                # from an earlier frame (motion tracking, see
+                # Tracker.motion_track). coasting answers "is the position
+                # real"; this answers "is the identity fresh". They are
+                # different questions and a moving token routinely has the
+                # first true and the second false.
+                "identity_fresh": not t.id_stale,
             })
         return out
 

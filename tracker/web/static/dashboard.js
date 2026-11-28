@@ -386,9 +386,56 @@ function setBadge(id, ok, text) {
   el.className = "badge" + (ok ? " ok" : "");
 }
 
+// ---- motion tracking -------------------------------------------------
+// Server-owned, not a local preference: it changes how the tracker
+// associates detections, so it is read back from the server rather than
+// assumed from the checkbox's markup.
+const motionTrackToggle = document.getElementById("motionTrackToggle");
+const motionTrackResult = document.getElementById("motionTrackResult");
+
+function describeMotionTrack(on) {
+  if (!motionTrackResult) return;
+  motionTrackResult.textContent = on
+    ? "On -- a moving token keeps reporting while its code is unreadable."
+    : "Off -- a moving token stops reporting until its code decodes again.";
+}
+
+if (motionTrackToggle) {
+  motionTrackToggle.addEventListener("change", async () => {
+    const want = motionTrackToggle.checked;
+    motionTrackResult.textContent = "Applying...";
+    try {
+      const r = await api("/api/tracking", {
+        method: "POST",
+        body: JSON.stringify({ motion_track: want }),
+      });
+      motionTrackToggle.checked = r.motion_track;
+      describeMotionTrack(r.motion_track);
+    } catch (e) {
+      // Put the box back where the server actually is, rather than
+      // leaving it showing a change that did not happen.
+      motionTrackToggle.checked = !want;
+      motionTrackResult.textContent = `Failed: ${e.message}`;
+    }
+  });
+}
+
 async function refreshTokens() {
   try {
     const data = await fetch("/api/tokens").then((r) => r.json());
+    // Reflect the server's actual setting, so a reload cannot leave the
+    // checkbox showing the markup's default while the tracker runs the
+    // opposite. Skipped while the box has focus, so it cannot fight a
+    // click that is still in flight.
+    if (motionTrackToggle && typeof data.motion_track === "boolean"
+        && document.activeElement !== motionTrackToggle) {
+      motionTrackToggle.checked = data.motion_track;
+      if (!motionTrackResult.textContent
+          || motionTrackResult.textContent.startsWith("On")
+          || motionTrackResult.textContent.startsWith("Off")) {
+        describeMotionTrack(data.motion_track);
+      }
+    }
     const tbody = document.querySelector("#tokenTable tbody");
     tbody.innerHTML = "";
     for (const t of data.tokens) {

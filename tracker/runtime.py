@@ -80,6 +80,10 @@ class TrackerRuntime:
                                           codebook=self.codebook)
         self.target_fps = target_fps
         self.rescan_hz = rescan_hz
+        # Motion tracking (Tracker.motion_track). Held here rather than
+        # only inside the pipeline so it survives a rebuild and can be
+        # toggled while running.
+        self.motion_track = False
 
         self.capture = None
         self.pipeline = None
@@ -97,7 +101,8 @@ class TrackerRuntime:
         # code managed 20 on a laptop that was not also serving a preview.
         self._preview_rect = None     # downscaled rectified view
         self._preview_raw = None      # downscaled raw (full camera FOV)
-        self._preview_tracks = []     # (x, y, r, id, coasting, age) in preview px
+        # (x, y, r, id, coasting, age, id_stale) in preview px
+        self._preview_tracks = []
         self._preview_scale = 1.0
         # Native pixel size of the image each preview view was downscaled
         # FROM. The dashboard needs this to turn a click on the preview
@@ -138,7 +143,8 @@ class TrackerRuntime:
                 "cannot build a pipeline before play-area calibration -- "
                 "there is no scale (px_per_mm) to work with")
         with self._lock:
-            self.pipeline = self.session.build_pipeline(rescan_hz=self.rescan_hz)
+            self.pipeline = self.session.build_pipeline(
+                rescan_hz=self.rescan_hz, motion_track=self.motion_track)
         return self.pipeline
 
     def start(self, camera_url):
@@ -213,7 +219,8 @@ class TrackerRuntime:
         re-calibration (e.g. re-running detector auto-tune mid-session)
         takes effect without a full restart."""
         with self._lock:
-            self.pipeline = self.session.build_pipeline(rescan_hz=self.rescan_hz)
+            self.pipeline = self.session.build_pipeline(
+                rescan_hz=self.rescan_hz, motion_track=self.motion_track)
 
     # ---- main loop ---------------------------------------------------------
     def _loop(self):
@@ -369,6 +376,7 @@ class TrackerRuntime:
         with self._lock:
             return {
                 "tokens": list(self._latest_tokens),
+                "motion_track": bool(self.motion_track),
                 "play_area_mm": play_area_mm,
                 # Read directly off the live capture rather than mirrored
                 # into _stats: it is a simple monotonic counter, and this
@@ -460,7 +468,8 @@ class TrackerRuntime:
             tracks = [(float(t.report_pos[0]) * scale,
                        float(t.report_pos[1]) * scale,
                        float(r_px), t.marker_id, bool(t.misses > 0),
-                       float(t.last_seen - t.created))
+                       float(t.last_seen - t.created),
+                       bool(getattr(t, "id_stale", False)))
                       for t in reported]
             raw_small = small(gray)
             with self._lock:
@@ -538,15 +547,27 @@ class TrackerRuntime:
         # through the homography onto the raw image would be a different
         # (and misleading-if-slightly-wrong) claim.
         if overlay and view != "raw":
-            for (x, y, r, mid, coasting, age) in tracks:
-                # green = measured this frame, amber = held position
-                col = (0, 180, 230) if coasting else (0, 200, 0)
+            for (x, y, r, mid, coasting, age, id_stale) in tracks:
+                # green  = measured AND identified this frame
+                # yellow = ring measured, identity carried (motion
+                #          tracking); the position is real, the id is not
+                #          freshly read, and those are worth telling apart
+                #          when looking for an id that has gone wrong
+                # cyan   = held position, nothing measured
+                if coasting:
+                    col = (0, 180, 230)
+                elif id_stale:
+                    col = (0, 210, 210)
+                else:
+                    col = (0, 200, 0)
                 cv2.circle(disp, (int(x), int(y)), max(3, int(r)), col, 2)
                 cv2.drawMarker(disp, (int(x), int(y)), col, cv2.MARKER_CROSS,
                                max(4, int(r * 0.4)), 1)
                 label = f"{mid}" if mid is not None else "?"
                 if coasting:
                     label += " hold"
+                elif id_stale:
+                    label += " ring"
                 cv2.putText(disp, label, (int(x - r), int(y - r - 6)),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.5, col, 2)
         ok, buf = cv2.imencode(".jpg", disp, [cv2.IMWRITE_JPEG_QUALITY, quality])

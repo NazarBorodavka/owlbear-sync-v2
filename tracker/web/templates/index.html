@@ -102,6 +102,40 @@
     </section>
 
     <section class="card">
+      <h2>Motion Tracking</h2>
+      <p class="hint">
+        While a token is moving, its code often cannot be read even though
+        the ring is still clearly detected. With this on, a detected ring
+        updates a moving token's position and the token keeps the identity
+        it already had, so a drag is reported continuously. With it off,
+        every reported position requires a positive decode of that token's
+        own code &mdash; stricter, but a drag then reports as a freeze
+        followed by a jump when it stops.
+      </p>
+      <label class="inline-check">
+        <input id="motionTrackToggle" type="checkbox" />
+        track moving tokens on the ring alone
+      </label>
+      <p class="hint">
+        <b>Off by default, and measured both ways.</b> On the recorded
+        clips at 10fps this clearly fixes the symptom: the median gap in
+        which a moving token goes unreported falls from 2150ms to 200ms on
+        the occlusion clip and from 400ms to 100ms on the slow-drag clip,
+        with the stationary clip bit-identical.
+      </p>
+      <p class="hint">
+        What keeps it off by default is the synthetic stress test, which
+        has heavy hand occlusion and a token-sized clutter disc on the
+        table: there it produces 4 reports placing a token more than 12mm
+        from where it really is, against none with this off. Those are
+        wrong positions, not just late ones, so the stricter behaviour is
+        still what ships. A stationary token is unaffected either way
+        &mdash; this path only engages above 15mm/s.
+      </p>
+      <p id="motionTrackResult" class="hint"></p>
+    </section>
+
+    <section class="card">
       <h2>Live Tokens</h2>
       <table id="tokenTable">
         <thead><tr><th>ID</th><th>Name</th><th>Position (mm)</th><th>Age (s)</th></tr></thead>
