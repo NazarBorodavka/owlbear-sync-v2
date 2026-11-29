@@ -20,6 +20,7 @@ Two structural decisions here remove whole classes of that behaviour:
 """
 import time
 import numpy as np
+from collections import Counter
 
 
 class Track:
@@ -227,6 +228,14 @@ class Track:
         inst = dist / dt
         # Short memory: two frames of real movement should open the motion
         # gate, and two frames of stillness should close it again.
+        # Symmetric, deliberately. An attack-fast/release-slow envelope
+        # (max of instantaneous and smoothed) was tried here to clear the
+        # below_min_speed rejections that dominate at 20fps, and measured
+        # as making no difference at all: 47 -> 47 on `slow`, 128 -> 124 on
+        # `fast`. The reason is that obs_speed is only updated from an
+        # ACCEPTED position, and those frames accept nothing, so there is
+        # no sample for a faster attack to act on. Reverted rather than
+        # kept on the grounds that it sounds right.
         self.obs_speed = 0.5 * self.obs_speed + 0.5 * inst
         if dist > 1e-6:
             ux, uy = dx / dist, dy / dist
@@ -236,6 +245,12 @@ class Track:
             mx, my = 0.5 * ox + 0.5 * ux, 0.5 * oy + 0.5 * uy
             n = float(np.hypot(mx, my))
             self.obs_dir = (mx / n, my / n) if n > 1e-6 else (0.0, 0.0)
+
+    def motion_gate_px(self, base_px, travel_frac, dt):
+        """Tolerance for accepting an unread ring as this token: a fixed
+        allowance for prediction noise, plus a share of the travel this
+        frame is expected to contain."""
+        return base_px + travel_frac * self.obs_speed * dt
 
     def dead_reckoned(self, dt):
         """Where this token should be, from OBSERVED speed and heading
@@ -351,7 +366,7 @@ class Tracker:
                  still_hold_s=20.0, still_tol_mm=4.0,
                  max_step_dt=0.25,
                  motion_track=False, motion_min_speed_mm_s=15.0,
-                 motion_max_offset_mm=10.0):
+                 motion_max_offset_mm=10.0, motion_offset_travel_frac=1.0):
         self.geom = geom
         self.px_per_mm = px_per_mm
         self.base_px = geom.r_out * px_per_mm
@@ -521,6 +536,31 @@ class Tracker:
         # the real case while leaving nothing like enough reach to grab a
         # neighbouring object.
         self.motion_max_offset_px = motion_max_offset_mm * px_per_mm
+        # ...plus this fraction of the distance the token is expected to
+        # cover in one frame.
+        #
+        # A fixed 10mm is only defensible if the prediction is good to
+        # 10mm, and it is not: the velocity it rests on comes from
+        # smoothed observations, so its error scales with the step size.
+        # Measured at the server's 10fps, the ring was being REJECTED by a
+        # mean of 58mm -- it was found, it was in the right place, and the
+        # gate said no, which collapsed acceptances on `fast` from 37 to
+        # 1. Prediction error on a single frame is of the order of the
+        # frame's own travel, so the tolerance has to be too.
+        #
+        # This widens only while a token is genuinely moving fast, and
+        # only around a prediction that is itself moving, so it does not
+        # reopen the stationary case: at rest obs_speed is ~0 and the gate
+        # is just motion_max_offset_px.
+        self.motion_offset_travel_frac = motion_offset_travel_frac
+        # Why a confirmed track did not get a measured position this
+        # frame, counted. "It still loses tracking sometimes" is not
+        # actionable: the motion path has several independent gates plus
+        # the prior requirement that a detection was associated at all,
+        # and each one implies a different fix. Guessing which was wrong
+        # twice already cost a working feature and a worse regression, so
+        # this counts instead.
+        self.reject_reasons = Counter()
         # Bounds a real, measured leak: a collision loser keeps being
         # tracked (by design -- it may yet earn its OWN identity if it is
         # a genuine second token, see _resolve_collisions), and a track
@@ -695,8 +735,34 @@ class Tracker:
                         and float(np.hypot(
                             d["x"] - t.dead_reckoned(dt)[0],
                             d["y"] - t.dead_reckoned(dt)[1]))
-                        <= self.motion_max_offset_px
+                        <= t.motion_gate_px(self.motion_max_offset_px,
+                                            self.motion_offset_travel_frac,
+                                            dt)
                     )
+                    if (t.marker_id is not None and mid is None
+                            and not same_place and not moving):
+                        # Which gate refused it. Checked in the same order
+                        # the condition evaluates, so the first failing
+                        # one is the one reported.
+                        if not self.motion_track:
+                            self.reject_reasons["motion_tracking_off"] += 1
+                        elif t.published_id is None:
+                            self.reject_reasons["never_published"] += 1
+                        elif t.obs_speed < self.motion_min_speed_px_s:
+                            self.reject_reasons["below_min_speed"] += 1
+                        else:
+                            dr = t.dead_reckoned(dt)
+                            off = float(np.hypot(d["x"] - dr[0],
+                                                 d["y"] - dr[1]))
+                            self.reject_reasons["off_prediction"] += 1
+                            self.reject_reasons["off_prediction_px_total"] += int(off)
+                    elif t.marker_id is not None and mid is not None \
+                            and mid != t.marker_id:
+                        self.reject_reasons["decoded_as_other_id"] += 1
+                    elif moving:
+                        self.reject_reasons["motion_accepted"] += 1
+                    elif same_place:
+                        self.reject_reasons["still_hold_accepted"] += 1
                     if same_place:
                         # An undecodable blob sitting within millimetres of
                         # where this token's id was last CONFIRMED is
@@ -757,6 +823,8 @@ class Tracker:
                     # the token is provably not going anywhere.
                     t.add_evidence(None, 0.0, 1.0 if same_place else decay, now)
             else:
+                if t.marker_id is not None:
+                    self.reject_reasons["no_detection_associated"] += 1
                 t.still_unbroken = False
                 t.misses += 1
                 t.note_missed(dt)
