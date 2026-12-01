@@ -81,6 +81,15 @@ const SNAP_MM = 150.0;
 // here is a scene update broadcast to every connected client, and the
 // gate below means a table at rest costs nothing either way.
 const PUSH_INTERVAL_MS = 30;
+// Minimum gap between projector-rect reads while sync view is on.
+//
+// Kept separate from PUSH_INTERVAL_MS deliberately. The rect refresh is
+// two SDK round trips into the parent frame, and it was running once per
+// push tick -- so raising the tick rate from 50ms to 30ms for smoother
+// motion silently raised that traffic by 65% as well, on the one client
+// that can least afford it while a pan is in flight. Motion wants a fast
+// tick; the rect only has to keep up with a hand dragging the map.
+const RECT_REFRESH_MS = 50;
 const MIN_MOVE_SCENE_UNITS = 0.5;
 
 let trackerUrl = localStorage.getItem("trackerUrl") || "";
@@ -91,6 +100,7 @@ let mappingByName = {};
 // from mappingByName and the names of whatever is in the scene now.
 let mapping = {};
 let sceneItemsCache = [];
+let itemById = new Map();      // id -> item, rebuilt by cacheItems
 let virtualTokens = [];
 let latestPhysicalTokens = [];
 let playAreaMm = null;
@@ -199,7 +209,7 @@ async function migrateLegacySceneMapping() {
   let changed = false;
   for (const [markerId, itemId] of Object.entries(legacy)) {
     if (mappingByName[markerId]) continue;        // newer pairing wins
-    const item = sceneItemsCache.find((i) => i.id === itemId);
+    const item = itemById.get(itemId);
     const name = item && itemName(item);
     if (name) {
       mappingByName[markerId] = name;
@@ -288,6 +298,12 @@ async function onSceneReady() {
 
 function cacheItems(items) {
   sceneItemsCache = items;
+  // Built once per change rather than scanned per lookup. pushTick needs
+  // the item behind each mapped marker on every tick, and a linear find
+  // made that cost scale with the SIZE OF THE SCENE -- fine on a bare
+  // map, progressively worse on a dungeon full of props, for work that
+  // repeats 33 times a second per token.
+  itemById = new Map(items.map((i) => [i.id, i]));
   virtualTokens = items.filter(
     (item) => item.layer === "CHARACTER" || item.layer === "MOUNT");
   // Names may have changed, so the derived pairing has to be rebuilt.
@@ -434,6 +450,7 @@ function stopPolling() {
   lastSampleAt = 0;
   segment = {};
   motionState = {};
+  lastReportedAt = {};
 }
 
 // One frame's worth of tracker data. Errors are handled by streamLoop,
@@ -536,6 +553,11 @@ let sampleIntervalMs = 0;
 let lastSampleAt = 0;
 // marker id -> { moving: bool, still: int } for the deadband hysteresis.
 let motionState = {};
+// marker id -> when the tracker last reported it at all, for pruning.
+let lastReportedAt = {};
+// How long a marker must go unreported before its interpolation state is
+// forgotten. Comfortably longer than the occasional dropped frame.
+const STALE_MARKER_MS = 3000;
 
 function noteSampleArrived() {
   const now = performance.now();
@@ -665,6 +687,38 @@ function acceptReading(key, pt, prev) {
 // is what lets the two run at different rates -- the tracker reports at
 // its own pace, the easing runs at PUSH_INTERVAL_MS.
 function updateTargets() {
+  // Forget markers the tracker has stopped reporting at all.
+  //
+  // Without this, every per-marker map (targetMm, smoothMm, segment,
+  // motionState) kept an entry for a marker taken off the table for the
+  // rest of the session, and pushTick went on interpolating and looking
+  // it up every tick for a token nothing was driving. Bounded by the
+  // codebook size so it was never going to exhaust anything, but it is
+  // wasted work in the hot path and it makes the panel's own state a
+  // misleading picture of what is actually being tracked.
+  //
+  // Done against the raw report rather than the accepted targets, so a
+  // marker merely sitting in the deadband is NOT forgotten -- it is
+  // still being seen, just not moving.
+  //
+  // And only after a sustained absence, not a single missing frame. A
+  // marker blinking out for one frame is routine; dropping its state
+  // then would throw away the leg it was mid-way through and make it
+  // SNAP on return instead of gliding, which is the opposite of what
+  // the rest of this file is for. STALE_MARKER_MS is long enough that
+  // only a marker genuinely off the table is forgotten.
+  const nowMs = performance.now();
+  for (const pt of latestPhysicalTokens) lastReportedAt[String(pt.marker_id)] = nowMs;
+  for (const key of Object.keys(targetMm)) {
+    const seen = lastReportedAt[key];
+    if (seen !== undefined && (nowMs - seen) < STALE_MARKER_MS) continue;
+    delete targetMm[key];
+    delete smoothMm[key];
+    delete segment[key];
+    delete motionState[key];
+    delete lastReportedAt[key];
+  }
+
   for (const pt of latestPhysicalTokens) {
     // Only act on a position that was actually READ this frame.
     //
@@ -712,10 +766,16 @@ function updateTargets() {
 // interval; without this, ticks would queue refreshes faster than they
 // complete and fall further and further behind.
 let _rectRefreshInFlight = false;
+let _lastRectRefreshAt = 0;
 
 async function pushTick() {
   if (travelling) return;          // see Travel Mode
   if (!anchorCtx) return;
+
+  // Read once, at the top: both the rect-refresh throttle below and the
+  // interpolation further down need it, and taking the clock twice in
+  // one tick would let them disagree about when "now" is.
+  const now = performance.now();
 
   // While sync view is on, the projector IS this view, so the rect has to
   // keep up with the pan rather than with the tracker poll. Refreshing it
@@ -723,18 +783,19 @@ async function pushTick() {
   // This runs at tick rate instead, and is the only SDK read in the hot
   // path.
   if (anchorCtx.mode === "projector" && syncViewActive
-      && !_rectRefreshInFlight) {
+      && !_rectRefreshInFlight
+      && (now - _lastRectRefreshAt) >= RECT_REFRESH_MS) {
     _rectRefreshInFlight = true;
+    _lastRectRefreshAt = now;
     visibleSceneRect()
       .then((r) => { if (r) { anchorCtx.rect = r; projectorRect = r; } })
       .catch(() => {})
       .finally(() => { _rectRefreshInFlight = false; });
   }
 
-  // Interpolation reads the clock directly rather than accumulating
-  // per-tick deltas, so a missed or late tick cannot drift the position
-  // away from where the elapsed time says it should be.
-  const now = performance.now();
+  // Interpolation reads the clock directly (see `now` above) rather than
+  // accumulating per-tick deltas, so a missed or late tick cannot drift
+  // the position away from where the elapsed time says it should be.
 
   // Motion is a straight line at constant speed between consecutive
   // samples (see updateTargets, which lays each leg down), not an ease
@@ -761,7 +822,7 @@ async function pushTick() {
   for (const [key, tgt] of Object.entries(targetMm)) {
     const itemId = mapping[key];
     if (!itemId) continue;
-    const targetItem = sceneItemsCache.find((i) => i.id === itemId);
+    const targetItem = itemById.get(itemId);
     if (!targetItem) continue;
 
     let cur = smoothMm[key];

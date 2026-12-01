@@ -356,14 +356,21 @@ class TrackerRuntime:
 
             # Exponential rolling average: one slow frame should show up
             # without a single outlier defining the reading forever.
+            # Seeded from the first sample rather than climbing from
+            # zero. Starting at zero means every reading is an
+            # underestimate for the first few dozen frames after a
+            # restart -- and since the pipeline's stages seed
+            # immediately, the two halves of the breakdown disagreed
+            # badly enough that the parts summed to more than the whole.
+            # Comparable statistics matter more here than a tidy
+            # initialiser, because this readout is the only way to see
+            # which stage is costing what on a deployed box.
             a = 0.1
             with self._lock:
-                m = self._stage_ms
-                m["gray"] = (1-a)*m["gray"] + a*1000*t_gray
-                m["rectify"] = (1-a)*m["rectify"] + a*1000*t_rect
-                m["preview"] = (1-a)*m["preview"] + a*1000*t_prev
-                m["total"] = ((1-a)*m["total"]
-                              + a*1000*(time.perf_counter() - t_all))
+                self._blend("gray", t_gray, a)
+                self._blend("rectify", t_rect, a)
+                self._blend("preview", t_prev, a)
+                self._blend("total", time.perf_counter() - t_all, a)
         except Exception as e:
             with self._lock:
                 self._stats["error"] = str(e)
@@ -375,6 +382,13 @@ class TrackerRuntime:
             self._stats["last_frame_time"] = now
         self._mark_frame()
         return True
+
+    def _blend(self, key, seconds, a):
+        """Folds one stage timing into its moving average, in ms. Caller
+        holds _lock."""
+        ms = 1000.0 * seconds
+        prev = self._stage_ms[key]
+        self._stage_ms[key] = ms if prev == 0.0 else (1 - a) * prev + a * ms
 
     def _mark_frame(self):
         """Publishes "a new frame exists" to anyone waiting."""
@@ -437,7 +451,16 @@ class TrackerRuntime:
                 # only visible symptom on a deployed box is a low fps
                 # number and an access log full of 200s.
                 "preview_src": dict(self._preview_src),
-                "timing_ms": ({**self.pipeline.timing_report(),
+                # EMAs on BOTH halves, so the parts are comparable with
+                # each other and sum to roughly the total. Mixing the
+                # pipeline's lifetime averages with these recent ones
+                # produced a breakdown that did not add up -- an
+                # apparent 18% of unaccounted time that was purely an
+                # artefact of the two statistics. frames/rescans stay
+                # cumulative, since they are counts and not rates.
+                "timing_ms": ({**self.pipeline.timing_ema(),
+                               "frames": self.pipeline.stats["frames"],
+                               "rescans": self.pipeline.stats["rescans"],
                                **{f"t_{k}": v
                                   for k, v in self._stage_ms.items()}}
                               if self.pipeline is not None else None),

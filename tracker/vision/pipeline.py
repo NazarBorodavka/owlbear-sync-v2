@@ -52,6 +52,23 @@ class Pipeline:
         self._last_rescan = -1e9
         self.stats = {"frames": 0, "rescans": 0,
                       "t_detect": 0.0, "t_decode": 0.0, "t_track": 0.0}
+        # Recent-frame cost, alongside the cumulative sums above.
+        #
+        # Both are wanted, for different questions. A whole-run average
+        # is the right statistic for a replay, which is one batch over a
+        # fixed clip. It is the wrong one for a live server: dividing a
+        # lifetime sum by a frame count that grows forever makes the
+        # reading progressively less able to show what is happening NOW,
+        # which is precisely what the dashboard is asked.
+        #
+        # Worse, the runtime's own stages (gray, rectify, preview, total)
+        # are exponential moving averages, so mixing the two in one
+        # readout produced a breakdown whose parts did not add up to its
+        # total -- an 18% discrepancy that reads as unaccounted time and
+        # sends you looking for work that is not there. Same smoothing
+        # constant as the runtime's, so the two are directly comparable.
+        self._ema = {"t_detect": 0.0, "t_decode": 0.0, "t_track": 0.0}
+        self._ema_a = 0.1
 
     def _should_rescan(self, now, n_tracked):
         if self.rescan_interval <= 0:
@@ -130,19 +147,32 @@ class Pipeline:
             self._last_rescan = now
             self.stats["rescans"] += 1
             cand += self.detector.detect(img)
-        self.stats["t_detect"] += time.perf_counter() - t0
+        dt_detect = time.perf_counter() - t0
+        self.stats["t_detect"] += dt_detect
+        self._note_ema("t_detect", dt_detect)
 
         t0 = time.perf_counter()
         decoded = [(d, self.matcher.decode(img, d["x"], d["y"],
                                            d.get("px_per_mm", self.px_per_mm)))
                    for d in cand]
         dets, decodes = self._merge_by_quality(decoded)
-        self.stats["t_decode"] += time.perf_counter() - t0
+        dt_decode = time.perf_counter() - t0
+        self.stats["t_decode"] += dt_decode
+        self._note_ema("t_decode", dt_decode)
 
         t0 = time.perf_counter()
         reported = self.tracker.step(dets, decodes, now=now)
-        self.stats["t_track"] += time.perf_counter() - t0
+        dt_track = time.perf_counter() - t0
+        self.stats["t_track"] += dt_track
+        self._note_ema("t_track", dt_track)
         return reported
+
+    def _note_ema(self, key, dt):
+        a = self._ema_a
+        prev = self._ema[key]
+        # Seed from the first sample rather than crawling up from zero,
+        # so the very first reading the dashboard shows is honest.
+        self._ema[key] = dt if prev == 0.0 else (1 - a) * prev + a * dt
 
     def _merge_by_quality(self, decoded):
         """Collapses candidates that are the SAME physical marker --
@@ -218,6 +248,11 @@ class Pipeline:
                 "identity_fresh": not t.id_stale,
             })
         return out
+
+    def timing_ema(self):
+        """Recent per-frame cost in ms, for live reporting. Comparable
+        with the runtime's own stage averages; see __init__."""
+        return {k: 1000.0 * v for k, v in self._ema.items()}
 
     def timing_report(self):
         n = max(1, self.stats["frames"])

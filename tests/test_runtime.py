@@ -25,8 +25,13 @@ def test_process_frame_reports_tokens_with_correct_mm_positions():
     px_mm = 3.5
     width_mm, height_mm = 257.0, 143.0   # matches a 900x500px raw frame at this scale
     corners = np.array([[0, 0], [900, 0], [900, 500], [0, 500]], dtype=np.float64)
+    # flip_180=False explicitly: in this synthetic setup the raw frame IS
+    # the play area, 1:1 and the same way up, so there is no half-turn
+    # between camera and projector to correct. The real installation has
+    # one, which is why calibrate_playarea defaults it to True -- see
+    # test_flip_180_inverts_reported_positions_end_to_end for that path.
     rt.session.calibrate_playarea(corners, width_mm, height_mm, px_mm,
-                                  already_undistorted=True)
+                                  already_undistorted=True, flip_180=False)
     rt.prepare_pipeline()
 
     rng = np.random.default_rng(3)
@@ -150,12 +155,58 @@ def test_start_is_idempotent():
         shutil.rmtree(d, ignore_errors=True)
 
 
+def test_flip_180_inverts_reported_positions_end_to_end():
+    """The default orientation, checked through the whole runtime rather
+    than only at the calibration layer.
+
+    The camera in this installation is mounted facing the opposite way
+    round from the projector, so calibrate_playarea defaults flip_180
+    True and a marker the camera sees near one corner must be reported
+    from the diagonally opposite one. Asserted end to end because the
+    flag has to survive the pipeline rebuild and the fused remap, not
+    just produce the right homography in isolation.
+    """
+    shutil.rmtree(TEST_DIR, ignore_errors=True)
+    rt = TrackerRuntime(TEST_DIR, n_ids=6)
+    px_mm = 3.5
+    width_mm, height_mm = 257.0, 143.0
+    corners = np.array([[0, 0], [900, 0], [900, 500], [0, 500]], dtype=np.float64)
+    # No flip_180 argument: take the shipped default.
+    rt.session.calibrate_playarea(corners, width_mm, height_mm, px_mm,
+                                  already_undistorted=True)
+    assert rt.session.playarea.flip_180 is True, \
+        "calibrate_playarea should default to the mounting this rig has"
+    rt.prepare_pipeline()
+
+    rng = np.random.default_rng(3)
+    cam_x_mm, cam_y_mm = 120.0, 80.0
+    for _ in range(4):
+        tokens = [{"id": 2, "x": cam_x_mm * px_mm, "y": cam_y_mm * px_mm,
+                  "rot_deg": 30.0}]
+        raw = sim.render_frame(tokens, rt.geom, rt.codebook, px_mm, (500, 900),
+                               rng, noise=0.02)
+        assert rt.process_frame(raw), rt.latest()["error"]
+
+    out = rt.latest()
+    assert len(out["tokens"]) == 1, out["tokens"]
+    t = out["tokens"][0]
+    # Half a turn about the centre of the play area.
+    want_x, want_y = width_mm - cam_x_mm, height_mm - cam_y_mm
+    err = np.hypot(t["x_mm"] - want_x, t["y_mm"] - want_y)
+    assert err < 1.5, (f"expected ({want_x:.1f},{want_y:.1f})mm, got "
+                       f"({t['x_mm']:.1f},{t['y_mm']:.1f})mm -- {err:.2f}mm off")
+    print(f"  flip_180 default puts a marker seen at ({cam_x_mm},{cam_y_mm})mm "
+          f"by the camera at ({t['x_mm']:.1f},{t['y_mm']:.1f})mm in the play "
+          f"area -- half a turn, {err:.2f}mm error")
+
+
 if __name__ == "__main__":
     if not CV2_AVAILABLE:
         print("cv2 not available -- skipping runtime tests")
         sys.exit(0)
     test_process_frame_before_calibration_fails_clearly()
     test_process_frame_reports_tokens_with_correct_mm_positions()
+    test_flip_180_inverts_reported_positions_end_to_end()
     test_process_frame_handles_bgr_input_like_a_real_camera()
     test_start_is_idempotent()
     print("\nall runtime tests passed")

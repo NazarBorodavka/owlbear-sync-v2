@@ -125,5 +125,48 @@ function autoMatchByName(mappingByName, tracked, virtualTokens) {
         Object.keys(pairing).length === 0);
 }
 
+// --- stale marker state is pruned, but not on a single blink ---------
+// Per-marker interpolation state has to be dropped when a mini leaves
+// the table, or pushTick keeps working on a marker nothing is driving.
+// But dropping it on ONE missing frame would discard the leg in
+// progress and make the token snap on return rather than glide, so the
+// prune waits for a sustained absence.
+{
+  const STALE_MS = 3000;
+  function makePruner() {
+    const target = {}, lastSeen = {};
+    return {
+      target,
+      tick(now, reportedIds) {
+        for (const id of reportedIds) { lastSeen[id] = now; target[id] = true; }
+        for (const k of Object.keys(target)) {
+          const seen = lastSeen[k];
+          if (seen !== undefined && (now - seen) < STALE_MS) continue;
+          delete target[k]; delete lastSeen[k];
+        }
+      },
+    };
+  }
+
+  const p = makePruner();
+  p.tick(0, ["1", "2"]);
+  check("both markers tracked while reported",
+        Object.keys(p.target).sort().join() === "1,2");
+
+  // marker 2 blinks out for a few frames
+  p.tick(100, ["1"]);
+  p.tick(200, ["1"]);
+  p.tick(300, ["1", "2"]);
+  check("a brief dropout does NOT discard the marker's state",
+        Object.keys(p.target).sort().join() === "1,2");
+
+  // ...now it is genuinely gone
+  for (let t = 400; t <= 400 + STALE_MS + 200; t += 100) p.tick(t, ["1"]);
+  console.log(`  after ${STALE_MS}ms absent: tracked = `
+            + `${Object.keys(p.target).sort().join() || "(none)"}`);
+  check("a sustained absence does discard it",
+        Object.keys(p.target).join() === "1");
+}
+
 console.log(fail ? `\n  ${fail} FAILED` : "\n  all mapping checks passed");
 process.exit(fail ? 1 : 0);
