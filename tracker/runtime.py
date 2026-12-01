@@ -121,6 +121,16 @@ class TrackerRuntime:
         # Guards start(): see there for why two concurrent starts used to
         # leave an orphaned capture holding the camera's only session.
         self._start_lock = threading.Lock()
+        # Frame-ready signal, for long-polling consumers.
+        #
+        # A sequence counter rather than a timestamp: a consumer asking
+        # "anything newer than X" against a float wall-clock has to worry
+        # about equality on floats and about the clock stepping, and gets
+        # nothing for it. A monotonic count answers the only question
+        # being asked. Its own Condition, not the main _lock, so a
+        # blocked reader can never hold up the tracking loop.
+        self._frame_cv = threading.Condition()
+        self._frame_seq = 0
         # Rolling per-stage cost for the stages OUTSIDE the pipeline.
         # Without these the dashboard could only account for detect +
         # decode + track, which on a deployed server added up to 72ms
@@ -312,6 +322,7 @@ class TrackerRuntime:
             with self._lock:
                 self._latest_tokens = []
                 self._stats["last_frame_time"] = now
+            self._mark_frame()
             return True
         try:
             t_all = time.perf_counter()
@@ -362,7 +373,40 @@ class TrackerRuntime:
             self._latest_tokens = tokens
             self._stats["error"] = None
             self._stats["last_frame_time"] = now
+        self._mark_frame()
         return True
+
+    def _mark_frame(self):
+        """Publishes "a new frame exists" to anyone waiting."""
+        with self._frame_cv:
+            self._frame_seq += 1
+            self._frame_cv.notify_all()
+
+    def wait_for_frame(self, since, timeout):
+        """Blocks until a frame newer than `since` exists, or timeout.
+
+        This is what lets a consumer track the pipeline at its own rate
+        instead of guessing an interval. A fixed poll cannot win here: set
+        it faster than the frame rate and most requests return the frame
+        already seen, set it slower and every reading is stale, and set it
+        anywhere near the frame period and the two beat against each
+        other so the age of the data swings between nothing and a whole
+        interval. Blocking until there is actually something new removes
+        the guess, and costs one request per frame instead of one per
+        tick.
+
+        Returns the current sequence number, whether or not it advanced --
+        the caller distinguishes "new frame" from "timed out" by
+        comparing with what it passed in.
+        """
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        with self._frame_cv:
+            while self._frame_seq <= since:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._frame_cv.wait(remaining)
+            return self._frame_seq
 
     # ---- consumer-facing API -------------------------------------------------
     def latest(self):
@@ -377,6 +421,10 @@ class TrackerRuntime:
             return {
                 "tokens": list(self._latest_tokens),
                 "motion_track": bool(self.motion_track),
+                # Monotonic frame counter. A consumer passes the last one
+                # it saw back as ?since= to block until there is a newer
+                # one; see wait_for_frame.
+                "frame_seq": self._frame_seq,
                 "play_area_mm": play_area_mm,
                 # Read directly off the live capture rather than mirrored
                 # into _stats: it is a simple monotonic counter, and this

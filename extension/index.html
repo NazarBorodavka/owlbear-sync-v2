@@ -26,10 +26,15 @@
       <p><b>Connect</b> &mdash; saves both and starts polling. Press it
       again after changing either. Polling then continues on its own. Both
       fields are remembered in this browser.</p>
-      <p>The status bar at the top is green while the camera is connected
-      (showing token count and frame rate), yellow if the camera dropped
-      or position sync is paused, red if this panel cannot reach the
-      tracker.</p>
+      <p>The status bar at the top is green while the camera is connected,
+      yellow if the camera dropped or position sync is paused, red if this
+      panel cannot reach the tracker.</p>
+      <p>It shows two rates: the <b>camera</b> frame rate the tracker
+      reports, and the rate samples are actually arriving <b>here</b>.
+      They should match closely &mdash; this panel follows the tracker
+      frame by frame rather than polling on a timer, so if the second
+      number is well below the first, the link or this browser is the
+      bottleneck rather than the camera.</p>
     </details>
   </section>
 

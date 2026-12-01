@@ -271,6 +271,21 @@ document.getElementById("clearPlayareaBtn").addEventListener("click", async () =
   refreshStatus();
 });
 
+document.getElementById("rotatePlayareaBtn").addEventListener("click", async () => {
+  const out = document.getElementById("playareaResult");
+  out.textContent = "Rotating...";
+  try {
+    const r = await api("/api/calibration/playarea/rotate180", { method: "POST" });
+    out.textContent = "Rotated 180 degrees. Corners are now "
+      + r.corners.map((c) => `(${c[0].toFixed(0)}, ${c[1].toFixed(0)})`).join(" ")
+      + ". Check a token near one corner of the table: it should now report "
+      + "from the same corner you are looking at.";
+  } catch (e) {
+    out.textContent = `Rotate failed: ${e.message}`;
+  }
+  refreshStatus();
+});
+
 // ---------------------------------------------------------------------
 // Lens calibration
 // ---------------------------------------------------------------------

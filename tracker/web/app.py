@@ -187,12 +187,42 @@ def _register_routes(app):
     # -----------------------------------------------------------------
     # Live video + tokens
     # -----------------------------------------------------------------
+    # Longest a long-poll may block. Has to be short enough that a
+    # client which has gone away does not keep a thread parked for ages,
+    # and long enough that a camera sitting idle does not turn the
+    # "stream" back into a busy poll. 10s is ~100 idle frames' worth.
+    TOKENS_WAIT_MAX_S = 10.0
+
     @app.route("/api/tokens")
     def api_tokens():
-        """Polled by the Owlbear Rodeo extension. Positions are in
-        millimetres relative to the calibrated play-area origin, plus the
-        play area's own size, so the extension can convert to its own
-        grid without needing to know anything about the camera."""
+        """Positions in millimetres relative to the calibrated play-area
+        origin, plus the play area's own size, so a consumer can convert
+        to its own grid without knowing anything about the camera.
+
+        Two modes, and the plain one is unchanged so the dashboard and
+        anything else polling it keep working:
+
+          GET /api/tokens                     -> answer immediately
+          GET /api/tokens?since=N&wait=2.5    -> block until frame_seq > N
+
+        The waiting form is what the Owlbear extension uses. A fixed poll
+        interval cannot be right: faster than the frame rate and most
+        requests return a frame already seen, slower and every reading is
+        stale, and near the frame period the two beat together so the age
+        of the data swings across a whole interval -- which is visible as
+        irregular, lurching token movement. Blocking until a frame
+        actually exists costs one request per frame and removes the guess.
+        """
+        since = request.args.get("since")
+        wait = request.args.get("wait")
+        if wait is not None:
+            try:
+                wait_s = min(float(wait), TOKENS_WAIT_MAX_S)
+                since_n = int(since) if since is not None else -1
+            except (TypeError, ValueError):
+                return jsonify({"error": "since must be an integer and "
+                                         "wait a number of seconds"}), 400
+            app.runtime.wait_for_frame(since_n, wait_s)
         out = app.runtime.latest()
         out["tokens"] = [
             {**t, "name": app.names.get(t["marker_id"])}
@@ -322,6 +352,21 @@ def _register_routes(app):
             return jsonify({"error": f"missing or invalid field: {e}"}), 400
         cal = PlayAreaCalibration(corners, width_mm, height_mm, px_per_mm)
         return jsonify(cal.coverage_summary(app.runtime.geom))
+
+    @app.route("/api/calibration/playarea/rotate180", methods=["POST"])
+    @auth.login_required
+    def rotate_playarea():
+        """Half-turns the play area. For when positions come out with both
+        axes inverted because the camera faces the opposite way from the
+        projector. See CalibrationSession.rotate_playarea_180."""
+        try:
+            cal = app.runtime.session.rotate_playarea_180()
+        except RuntimeError as e:
+            return jsonify({"error": str(e)}), 400
+        if app.runtime.pipeline is not None:
+            app.runtime.rebuild_pipeline()
+        return jsonify({"ok": True, "corners": cal.corners_px.tolist(),
+                        **cal.coverage_summary(app.runtime.geom)})
 
     @app.route("/api/calibration/playarea", methods=["DELETE"])
     @auth.login_required

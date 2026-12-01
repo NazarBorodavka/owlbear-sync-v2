@@ -137,6 +137,56 @@ def test_detector_calibration_and_pipeline_build():
     print("  all three calibration stages survive a fresh session reload together")
 
 
+def test_rotate_playarea_180_inverts_both_axes():
+    """The symptom this exists for: every reported position comes out with
+    both axes inverted, because the camera faces the opposite way round
+    from the projector so the first corner clicked is the FAR corner.
+
+    Checked as a round trip through the homography rather than by
+    inspecting the corner list, because the corner list is an
+    implementation detail and the millimetre frame is the contract.
+    """
+    data_dir = "/tmp/v2_rotate_test"
+    shutil.rmtree(data_dir, ignore_errors=True)
+    os.makedirs(data_dir)
+    s = CalibrationSession(data_dir, geom=RingGeometry(),
+                           codebook=load_codebook(n_ids=6))
+    W_MM, H_MM, PPM = 905.0, 510.0, 3.5
+    s.calibrate_playarea([[0, 0], [100, 0], [100, 60], [0, 60]],
+                         W_MM, H_MM, PPM, already_undistorted=True)
+
+    def cam_to_mm(x, y):
+        q = s.playarea.H @ np.array([x, y, 1.0])
+        q /= q[2]
+        return q[0] / PPM, q[1] / PPM
+
+    before = cam_to_mm(0.0, 0.0)
+    assert abs(before[0]) < 1.0 and abs(before[1]) < 1.0, before
+
+    s.rotate_playarea_180()
+    after = cam_to_mm(0.0, 0.0)
+    assert abs(after[0] - W_MM) < 1.5 and abs(after[1] - H_MM) < 1.5, after
+
+    # Half a turn is its own inverse applied twice -- so the operator who
+    # presses it by mistake can press it again rather than recalibrating.
+    s.rotate_playarea_180()
+    again = cam_to_mm(0.0, 0.0)
+    assert abs(again[0]) < 1.0 and abs(again[1]) < 1.0, again
+
+    # It must be a ROTATION, not a reflection: the centre is a fixed
+    # point, and that is also why a test that only checked the centre
+    # (as extension/anchor_math.test.mjs does) could never have caught
+    # the inversion this fixes.
+    s.rotate_playarea_180()
+    mid_before = cam_to_mm(50.0, 30.0)
+    s.rotate_playarea_180()
+    mid_after = cam_to_mm(50.0, 30.0)
+    assert abs(mid_before[0] - mid_after[0]) < 1.5, (mid_before, mid_after)
+    assert abs(mid_before[1] - mid_after[1]) < 1.5, (mid_before, mid_after)
+    print("  rotate_playarea_180 inverts both axes, is its own inverse, "
+          "and holds the centre fixed")
+
+
 if __name__ == "__main__":
     if not CV2_AVAILABLE:
         print("cv2 not available -- skipping calibration tests "
@@ -145,4 +195,5 @@ if __name__ == "__main__":
     test_lens_calibration_recovers_true_intrinsics()
     test_playarea_homography_roundtrip()
     test_detector_calibration_and_pipeline_build()
+    test_rotate_playarea_180_inverts_both_axes()
     print("\nall calibration tests passed")

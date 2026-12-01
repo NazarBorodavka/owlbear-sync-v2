@@ -270,6 +270,59 @@ def test_coasting_is_true_when_the_position_is_not_a_fresh_read():
 
 
 
+def test_tokens_long_poll_blocks_until_a_frame_arrives():
+    """The streaming contract the extension depends on.
+
+    A fixed poll interval cannot be right at any value -- faster than the
+    frame rate and most requests return a frame already seen, slower and
+    every reading is stale, and near the frame period the two beat
+    together so the age of the data swings across a whole interval, which
+    is visible as lurching token movement. ?since=&wait= removes the
+    guess, and this pins the three behaviours it has to get right.
+    """
+    import threading
+    import time as _t
+
+    app = _fresh_app()
+    client = app.test_client()
+
+    # 1. The plain form must stay immediate and unchanged -- the dashboard
+    #    polls it on a timer and must never be made to block.
+    t0 = _t.monotonic()
+    r = client.get("/api/tokens")
+    assert r.status_code == 200
+    assert (_t.monotonic() - t0) < 0.2, "the plain form must not block"
+    assert "frame_seq" in r.get_json(), "consumers need a sequence to wait on"
+
+    # 2. With no camera running no frame ever arrives, so a wait must time
+    #    out and answer anyway rather than hanging forever.
+    t0 = _t.monotonic()
+    r = client.get("/api/tokens?since=0&wait=0.3")
+    waited = _t.monotonic() - t0
+    assert r.status_code == 200
+    assert 0.2 < waited < 2.0, f"idle wait returned after {waited:.2f}s"
+
+    # 3. A frame arriving must release the waiter promptly -- this is the
+    #    whole point, and the thing a timer cannot do.
+    def fire():
+        _t.sleep(0.15)
+        app.runtime._mark_frame()
+
+    threading.Thread(target=fire, daemon=True).start()
+    t0 = _t.monotonic()
+    r = client.get("/api/tokens?since=0&wait=5")
+    released = _t.monotonic() - t0
+    assert r.status_code == 200
+    assert released < 1.0, f"a new frame took {released:.2f}s to release the wait"
+    assert r.get_json()["frame_seq"] > 0
+
+    # Garbage arguments are refused rather than silently treated as 0,
+    # which would turn a typo into a busy loop against the server.
+    assert client.get("/api/tokens?since=abc&wait=1").status_code == 400
+    print(f"  long-poll: plain form immediate, idle wait returns in "
+          f"{waited:.2f}s, a frame releases it in {released:.2f}s")
+
+
 if __name__ == "__main__":
     if not DEPS_AVAILABLE:
         print("flask/cv2 not available -- skipping app tests")
@@ -283,4 +336,5 @@ if __name__ == "__main__":
     test_camera_start_does_not_require_calibration()
     test_tokens_payload_matches_what_the_extension_reads()
     test_coasting_is_true_when_the_position_is_not_a_fresh_read()
+    test_tokens_long_poll_blocks_until_a_frame_arrives()
     print("\nall app tests passed")

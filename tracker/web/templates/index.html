@@ -82,6 +82,20 @@
         <button id="calibratePlayareaBtn">Calibrate</button>
         <button id="clearPlayareaBtn" class="secondary">Clear</button>
       </div>
+      <div class="row">
+        <button id="rotatePlayareaBtn" class="secondary">Rotate 180&deg;</button>
+      </div>
+      <p class="hint">
+        Use <b>Rotate 180&deg;</b> if token positions come out inverted on
+        both axes &mdash; that means the camera faces the opposite way
+        round from the projector, so the corner clicked first is the far
+        corner rather than the near one. This re-orders the stored corners
+        instead of flipping signs downstream, so the rectified preview and
+        the reported coordinates stay in agreement. Press it twice to get
+        back. A camera mounted <i>sideways</i> is not this &mdash; that
+        needs recalibrating, since a quarter turn also swaps width for
+        height.
+      </p>
       <p id="playareaResult" class="hint"></p>
     </section>
 

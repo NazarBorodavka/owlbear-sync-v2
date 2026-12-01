@@ -90,6 +90,44 @@ class CalibrationSession:
         self.store.save("playarea", cal.to_dict())
         return cal
 
+    def rotate_playarea_180(self):
+        """Rotates the stored play area half a turn, in place.
+
+        The corner list is ordered top-left, top-right, bottom-right,
+        bottom-left and is mapped to (0,0), (W,0), (W,H), (0,H) by
+        _compute_homography -- so the corner the operator clicks FIRST is
+        what defines the origin of the millimetre frame. If the camera is
+        mounted the opposite way round from the projector (or the
+        operator simply started clicking from the far corner), every
+        reported position comes out with both axes inverted: a half-turn,
+        which reads as "mirrored in x and y".
+
+        Rotating the corner list by two fixes that at the source rather
+        than bolting a sign flip onto the reporting path. Everything
+        downstream -- millimetres, the rectified preview, the dashboard
+        overlay -- stays consistent with each other, because there is
+        still exactly one definition of the frame. A sign flip applied at
+        report time would instead leave the preview disagreeing with the
+        coordinates, which is the kind of split-brain that is painful to
+        debug six months later.
+
+        Deliberately 180 only. A quarter turn would also have to swap
+        width_mm with height_mm (and the output aspect with them), which
+        is a different and much more invasive operation; a camera mounted
+        sideways should be remounted or recalibrated.
+        """
+        if self.playarea is None:
+            raise RuntimeError("play-area is not calibrated -- nothing to rotate")
+        c = self.playarea.corners_px
+        rotated = np.vstack([c[2], c[3], c[0], c[1]])
+        cal = PlayAreaCalibration(rotated, self.playarea.width_mm,
+                                  self.playarea.height_mm,
+                                  self.playarea.px_per_mm)
+        self.playarea = cal
+        self._fused_key = None
+        self.store.save("playarea", cal.to_dict())
+        return cal
+
     def clear_playarea(self):
         self.playarea = None
         self._fused_key = None

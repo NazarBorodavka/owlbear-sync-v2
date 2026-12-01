@@ -15,35 +15,32 @@
 import OBR from "https://cdn.jsdelivr.net/npm/@owlbear-rodeo/sdk@3.1.0/+esm";
 
 const METADATA_KEY = "com.physicaltokentracker/mapping";
-const POLL_INTERVAL_MS = 150;     // ~6.7Hz poll of /api/tokens -- see README for why
-                                   // this is plenty: the tracker pipeline itself runs
-                                   // at 15fps+, and a local-network JSON poll at this
-                                   // rate costs single-digit ms, nowhere near a
-                                   // bottleneck worth a WebSocket's added complexity.
-// Exponential easing rate, 1/s. Was declared in v2 and never used -- the
-// scene was written with the raw tracked position each poll, so a token
-// advanced in ~150ms steps. 20/s is a ~50ms time constant: visibly a
-// glide rather than a jump, without lagging far enough behind a dragged
-// mini to look detached from it.
-//
-// Steady-state lag behind a mini moving at constant speed is about
-// speed/rate, so at 20/s: 5mm at a 100mm/s nudge, 25mm at a 500mm/s
-// flick -- under a token base even at the fast end. Lower it for a more
-// obvious glide at the cost of trailing further behind the hand; most of
-// the visible improvement comes from ticking at PUSH_INTERVAL_MS at all,
-// which turns ~7 scene writes a second into 20.
-const SMOOTH_RATE = 20;
+// Only used against a server too old to support /api/tokens?since= --
+// the normal path is streamLoop(), which follows the tracker frame by
+// frame and needs no interval at all. Kept so a mismatched
+// server/extension pair degrades to the old behaviour instead of
+// spinning as fast as the network allows.
+const POLL_INTERVAL_MS = 150;
+// How long a long-poll may block before returning whatever it has. Only
+// a keepalive: the server answers the instant a frame exists, so this
+// matters only when the camera is idle or stopped.
+const STREAM_WAIT_S = 5;
+// Fallback sample period, used only until two samples have arrived and
+// the real one can be measured.
+const DEFAULT_SAMPLE_MS = 100;
 // A step larger than this is not a hand moving a mini; it is a
-// lift-and-place or a re-acquisition. Eased, those would slide the token
-// across everything in between. 150mm is well above what continuous
-// motion produces between polls -- a brisk 500mm/s drag covers ~75mm in
-// a 150ms poll -- so real drags stay smooth and only genuine relocations
-// snap.
+// lift-and-place or a re-acquisition. Interpolated, those would slide
+// the token across everything in between. 150mm is well above what
+// continuous motion produces between samples -- a brisk 500mm/s drag
+// covers ~50mm at 10fps -- so real drags stay smooth and only genuine
+// relocations snap.
 const SNAP_MM = 150.0;
-// 20Hz. The poll runs at 150ms, which is too coarse to ease against, but
-// pushing at display rate would broadcast a scene update 60 times a
-// second to every connected client.
-const PUSH_INTERVAL_MS = 50;
+// ~33Hz. Three or four steps across a ~100ms sample segment, which is
+// enough for the constant-velocity interpolation to read as continuous
+// motion rather than as visible stepping. Not display rate: every write
+// here is a scene update broadcast to every connected client, and the
+// gate below means a table at rest costs nothing either way.
+const PUSH_INTERVAL_MS = 30;
 const MIN_MOVE_SCENE_UNITS = 0.5;
 
 let trackerUrl = localStorage.getItem("trackerUrl") || "";
@@ -96,10 +93,30 @@ function authHeaders() {
 
 async function apiFetch(path, options = {}) {
   const url = new URL(path, trackerUrl).toString();
-  const res = await fetch(url, {
-    ...options,
-    headers: { ...authHeaders(), ...(options.headers || {}) },
-  });
+  // Every request gets a deadline. The streaming request deliberately
+  // blocks server-side for up to STREAM_WAIT_S, so a plain fetch with no
+  // timeout is indistinguishable from a dropped connection -- and the
+  // stream loop would wait on it forever rather than retrying. The
+  // server caps its own wait, so anything past that plus slack is a
+  // genuinely dead link.
+  const timeoutMs = options.timeoutMs
+    ?? (STREAM_WAIT_S * 1000 + 5000);
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  let res;
+  try {
+    res = await fetch(url, {
+      ...options,
+      signal: ctrl.signal,
+      headers: { ...authHeaders(), ...(options.headers || {}) },
+    });
+  } catch (e) {
+    throw (e && e.name === "AbortError")
+      ? new Error(`no response within ${(timeoutMs / 1000).toFixed(0)}s`)
+      : e;
+  } finally {
+    clearTimeout(timer);
+  }
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));
     throw new Error(body.error || `${res.status} ${res.statusText}`);
@@ -198,35 +215,96 @@ OBR.onReady(async () => {
 // ---------------------------------------------------------------------
 // Polling the tracker
 // ---------------------------------------------------------------------
+// Follows the tracker frame by frame instead of on a timer.
+//
+// The old fixed 150ms interval could not be right at any value, because
+// the tracker's own frame period is both unknown here and variable
+// (~94ms at the 10.6fps the server currently manages). Poll faster than
+// it produces and most requests return a frame already seen; poll slower
+// and every reading is stale; poll anywhere near it and the two beat
+// together, so the age of the data swings between nothing and a whole
+// interval -- which is exactly the irregular, lurching movement this is
+// fixing. /api/tokens?since=&wait= blocks server-side until there is
+// genuinely something new, so this loop runs at the frame rate without
+// knowing what the frame rate is.
+let streamStop = false;
+let streamRunning = false;
+
+async function streamLoop() {
+  if (streamRunning) return;
+  streamRunning = true;
+  let seq = -1;
+  let backoffMs = 0;
+  while (!streamStop) {
+    try {
+      const data = await apiFetch(
+        `/api/tokens?since=${seq}&wait=${STREAM_WAIT_S}`);
+      if (typeof data.frame_seq === "number") {
+        // Only treat it as a sample if the frame actually advanced; a
+        // long-poll that times out on an idle camera returns the same
+        // frame, and feeding that to the interpolator would read as the
+        // token having stopped and restarted.
+        if (data.frame_seq !== seq) {
+          seq = data.frame_seq;
+          onSample(data);
+        }
+      } else {
+        // Server predates ?since= support: fall back to the old
+        // behaviour rather than spinning as fast as the network allows.
+        onSample(data);
+        await new Promise((r) => setTimeout(r, POLL_INTERVAL_MS));
+      }
+      backoffMs = 0;
+    } catch (e) {
+      setStatus(`Tracker error: ${e.message}`, "error");
+      // Back off on failure so a stopped server is not hammered, but
+      // recover quickly once it answers again.
+      backoffMs = Math.min(backoffMs ? backoffMs * 2 : 250, 5000);
+      await new Promise((r) => setTimeout(r, backoffMs));
+    }
+  }
+  streamRunning = false;
+}
+
 function startPolling() {
   stopPolling();
-  pollTimer = setInterval(pollOnce, POLL_INTERVAL_MS);
-  pollOnce();
+  streamStop = false;
+  streamLoop();
 }
 
 function stopPolling() {
+  streamStop = true;
   if (pollTimer) clearInterval(pollTimer);
   pollTimer = null;
   if (pushTimer) clearInterval(pushTimer);
   pushTimer = null;
-  lastPushAt = 0;
+  sampleIntervalMs = 0;
+  lastSampleAt = 0;
+  segment = {};
 }
 
-async function pollOnce() {
-  try {
-    const data = await apiFetch("/api/tokens");
-    latestPhysicalTokens = data.tokens || [];
-    playAreaMm = data.play_area_mm;
-    setStatus(
-      data.connected ? `Tracking (${latestPhysicalTokens.length} tokens, ${data.fps.toFixed(0)}fps)` : "Camera disconnected",
-      data.connected ? "ready" : "warn"
-    );
-    autoMatchByName();
-    await pushPositions();
-    renderMappingUI();
-  } catch (e) {
-    setStatus(`Tracker error: ${e.message}`, "error");
-  }
+// One frame's worth of tracker data. Errors are handled by streamLoop,
+// which owns the retry/backoff policy -- this only has to deal with a
+// sample that did arrive.
+async function onSample(data) {
+  noteSampleArrived();
+  latestPhysicalTokens = data.tokens || [];
+  playAreaMm = data.play_area_mm;
+  // Report the rate SAMPLES actually arrive at, next to the rate the
+  // tracker claims. If those two disagree, the problem is the link or
+  // this loop, not the camera -- and that was not previously
+  // distinguishable from the panel.
+  const arrHz = sampleIntervalMs ? (1000 / sampleIntervalMs) : 0;
+  setStatus(
+    data.connected
+      ? `Tracking (${latestPhysicalTokens.length} tokens, `
+        + `${data.fps.toFixed(0)}fps camera`
+        + (arrHz ? `, ${arrHz.toFixed(0)}/s here` : "") + ")"
+      : "Camera disconnected",
+    data.connected ? "ready" : "warn");
+  autoMatchByName();
+  await pushPositions();
+  renderMappingUI();
 }
 
 // Convenience auto-matching: if a physical token's assigned name (set in
@@ -269,9 +347,36 @@ function autoMatchByName() {
 // avoided elsewhere.
 let targetMm = {};        // marker_id -> {x, y, name} most recent READ
 let smoothMm = {};        // marker_id -> {x, y} what is on the map now
+// marker_id -> the straight line currently being traversed:
+// {fromX, fromY, toX, toY, startAt, durMs}. One segment per sample, so
+// the token travels at a constant speed and arrives exactly as the next
+// sample is due. See pushTick for why that beats easing toward a target.
+let segment = {};
 let anchorCtx = null;     // mm -> scene conversion, refreshed per poll
 let pushTimer = null;
-let lastPushAt = 0;
+
+// --- sample timing, for interpolation --------------------------------
+// Measured arrival period of tracker frames, smoothed. Interpolation
+// needs to know how long a segment between two samples should take, and
+// it cannot be assumed: the tracker's frame rate varies with load (it
+// has run anywhere from 4 to 20fps across this project's life).
+let sampleIntervalMs = 0;
+let lastSampleAt = 0;
+
+function noteSampleArrived() {
+  const now = performance.now();
+  if (lastSampleAt) {
+    const dt = now - lastSampleAt;
+    // Ignore absurd gaps (tab backgrounded, server restarted) rather
+    // than letting one of them poison the estimate for the next minute.
+    if (dt > 10 && dt < 2000) {
+      sampleIntervalMs = sampleIntervalMs
+        ? 0.8 * sampleIntervalMs + 0.2 * dt
+        : dt;
+    }
+  }
+  lastSampleAt = now;
+}
 
 // Refreshed once per poll rather than per token: these are properties of
 // the scene or the client. The grid used to be queried inside the token
@@ -365,6 +470,24 @@ function updateTargets() {
       continue;
     }
     targetMm[key] = { x: pt.x_mm, y: pt.y_mm, name: pt.name };
+
+    // Start a new leg from wherever the token is being drawn right now,
+    // not from the previous target: if the last leg was cut short (a
+    // late sample, a backgrounded tab) the drawn position is what the
+    // operator can actually see, and interpolating from anywhere else
+    // would make the token jump before it moves.
+    const at = smoothMm[key];
+    const far = at && Math.hypot(pt.x_mm - at.x, pt.y_mm - at.y) > SNAP_MM;
+    if (!at || far) {
+      segment[key] = null;        // snap; pushTick handles the teleport
+    } else {
+      segment[key] = {
+        fromX: at.x, fromY: at.y,
+        toX: pt.x_mm, toY: pt.y_mm,
+        startAt: performance.now(),
+        durMs: sampleIntervalMs || DEFAULT_SAMPLE_MS,
+      };
+    }
   }
 }
 
@@ -392,13 +515,31 @@ async function pushTick() {
       .finally(() => { _rectRefreshInFlight = false; });
   }
 
+  // Interpolation reads the clock directly rather than accumulating
+  // per-tick deltas, so a missed or late tick cannot drift the position
+  // away from where the elapsed time says it should be.
   const now = performance.now();
-  const dt = lastPushAt ? Math.min((now - lastPushAt) / 1000, 0.5) : 0;
-  lastPushAt = now;
-  // Frame-rate independent exponential easing: the fraction covered per
-  // tick is derived from dt, so a slow tick does not crawl and a fast
-  // one does not overshoot.
-  const alpha = dt > 0 ? 1 - Math.exp(-SMOOTH_RATE * dt) : 1;
+
+  // Motion is a straight line at constant speed between consecutive
+  // samples (see updateTargets, which lays each leg down), not an ease
+  // toward the newest target.
+  //
+  // Exponential easing was the wrong tool and it is worth being precise
+  // about why, because it looked reasonable. The rate was 20/s, a 50ms
+  // time constant, so one tick covered 63% of the remaining gap and
+  // three covered 95% -- while samples arrived every ~100ms or worse.
+  // The token lunged most of the way immediately, crawled through the
+  // asymptote, then sat still waiting for the next sample: lurch,
+  // settle, pause, repeat. That is the jerkiness, and no choice of rate
+  // fixes it, because a decay constant knows nothing about when the
+  // next instruction is due. Too fast and it stops early; too slow and
+  // it never catches up.
+  //
+  // Interpolating along a timed leg instead means the token is moving
+  // whenever the mini is moving, at the speed the mini is actually
+  // going, arriving just as the next sample lands. The lag is then one
+  // sample period and nothing else -- predictable rather than a tail
+  // that asymptotes.
 
   const updates = [];
   for (const [key, tgt] of Object.entries(targetMm)) {
@@ -408,16 +549,22 @@ async function pushTick() {
     if (!targetItem) continue;
 
     let cur = smoothMm[key];
-    const far = cur && Math.hypot(tgt.x - cur.x, tgt.y - cur.y) > SNAP_MM;
-    if (!cur || far) {
+    const seg = segment[key];
+    if (!cur || !seg) {
       // First sight of this token, or a step too large to be a hand
       // moving it -- a lift-and-place, or a re-acquisition after the
-      // code was unreadable for a while. Easing across that would slide
-      // the token over everything in between; go straight there.
+      // code was unreadable for a while. Interpolating across that
+      // would slide the token over everything in between; go straight
+      // there. (updateTargets clears the segment to request this.)
       cur = { x: tgt.x, y: tgt.y };
     } else {
-      cur = { x: cur.x + (tgt.x - cur.x) * alpha,
-              y: cur.y + (tgt.y - cur.y) * alpha };
+      // Constant speed along the current leg, clamped at both ends. At
+      // t = 1 the token is exactly on the last sample and stays there,
+      // so a late or dropped sample holds position rather than
+      // overshooting into a guess.
+      const t = Math.min(1, Math.max(0, (now - seg.startAt) / seg.durMs));
+      cur = { x: seg.fromX + (seg.toX - seg.fromX) * t,
+              y: seg.fromY + (seg.toY - seg.fromY) * t };
     }
     smoothMm[key] = cur;
 
