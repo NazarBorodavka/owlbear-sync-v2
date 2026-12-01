@@ -287,6 +287,85 @@ document.getElementById("rotatePlayareaBtn").addEventListener("click", async () 
 });
 
 // ---------------------------------------------------------------------
+// Token names
+// ---------------------------------------------------------------------
+// Persistent, per-marker, and stored on the tracker rather than in a
+// scene -- which is the whole point. The Owlbear extension pairs a
+// marker to a scene token by NAME, so a name set here survives changing
+// scene, reopening the room and refreshing the browser, none of which
+// scene-scoped state does.
+let nameCount = 6;          // replaced from /api/version
+let knownNames = {};
+let nameRowsBuilt = false;
+
+async function loadNames() {
+  try {
+    const v = await fetch("/api/version").then((r) => r.json());
+    if (v.codebook && v.codebook.n_ids) nameCount = v.codebook.n_ids;
+  } catch (e) { /* keep the default */ }
+  try {
+    knownNames = await api("/api/names");
+  } catch (e) {
+    knownNames = {};
+  }
+  buildNameRows();
+}
+
+function buildNameRows() {
+  const box = document.getElementById("nameList");
+  if (!box || nameRowsBuilt) return;
+  box.innerHTML = "";
+  for (let id = 0; id < nameCount; id++) {
+    const row = document.createElement("div");
+    row.className = "name-row";
+
+    const label = document.createElement("span");
+    label.className = "name-id";
+    label.textContent = `ID ${id}`;
+    row.appendChild(label);
+
+    const input = document.createElement("input");
+    input.type = "text";
+    input.placeholder = `(unnamed marker ${id})`;
+    input.value = knownNames[String(id)] || "";
+    input.dataset.markerId = String(id);
+    // Saved on commit rather than per keystroke: every save is a disk
+    // write on the tracker, and a half-typed name is not worth one.
+    input.addEventListener("change", () => saveName(id, input.value));
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") input.blur();
+    });
+    row.appendChild(input);
+
+    const seen = document.createElement("span");
+    seen.className = "name-seen";
+    seen.id = `nameSeen${id}`;
+    seen.textContent = "not seen";
+    row.appendChild(seen);
+
+    box.appendChild(row);
+  }
+  nameRowsBuilt = true;
+}
+
+async function saveName(id, value) {
+  const out = document.getElementById("namesResult");
+  try {
+    const r = await api(`/api/names/${id}`, {
+      method: "PUT",
+      body: JSON.stringify({ name: value.trim() }),
+    });
+    knownNames[String(id)] = r.name || "";
+    out.textContent = r.name
+      ? `Marker ${id} is now "${r.name}". Give the Owlbear token the same `
+        + `name and they will pair up automatically.`
+      : `Marker ${id} name cleared.`;
+  } catch (e) {
+    out.textContent = `Could not save: ${e.message}`;
+  }
+}
+
+// ---------------------------------------------------------------------
 // Lens calibration
 // ---------------------------------------------------------------------
 let chessboardFrames = [];
@@ -459,6 +538,17 @@ async function refreshTokens() {
         `<td>${t.x_mm.toFixed(0)}, ${t.y_mm.toFixed(0)}</td><td>${t.age_s.toFixed(1)}</td>`;
       tbody.appendChild(tr);
     }
+    // Mark which markers the camera can see right now, so naming is not
+    // guesswork about which disc is which: put one on the table, see
+    // which row lights up, name that row.
+    const live = new Set(data.tokens.map((t) => String(t.marker_id)));
+    for (let id = 0; id < nameCount; id++) {
+      const el = document.getElementById(`nameSeen${id}`);
+      if (!el) continue;
+      const seen = live.has(String(id));
+      el.textContent = seen ? "on table" : "not seen";
+      el.classList.toggle("live", seen);
+    }
     document.getElementById("globalStatus").textContent =
       data.connected ? `connected, ${data.fps.toFixed(0)}fps, ${data.tokens.length} tokens` : "camera disconnected";
   } catch (e) {
@@ -471,6 +561,7 @@ document.getElementById("manifestUrl").textContent =
 
 refreshStatus();
 refreshTokens();
+loadNames();
 setInterval(refreshStatus, 5000);
 setInterval(refreshTokens, 1000);
 

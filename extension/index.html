@@ -185,14 +185,22 @@
     <div id="mappingList"></div>
     <details class="what">
       <summary>How this works</summary>
-      <p>One row per marker the camera can currently see, named from the
-      tracker dashboard if you have named it there. Pick the scene token
-      each should move.</p>
-      <p>A marker whose name already matches a scene token is paired up
-      automatically; that never overrides a choice you made by hand.
-      Deleting a token from the scene clears its row. Saved into the scene
-      itself, so it travels with the scene file and does not need redoing
-      next session.</p>
+      <p>One row per marker the camera can currently see, labelled with
+      the name you gave it in the <b>tracker dashboard</b>. Pick the
+      scene token each should drive.</p>
+      <p><b>Pairing is by name, and it belongs to the room rather than to
+      one scene.</b> Name a marker in the tracker, give the token the same
+      name, and they pair themselves &mdash; in this scene, in every scene
+      you open afterwards, and after a browser refresh. Opening a fresh
+      scene that contains a token called the same thing picks the marker
+      up again with nothing to set up.</p>
+      <p>A pairing you make by hand is never overridden by automatic
+      matching. If a paired token is not in the current scene the row
+      says so and keeps the pairing, rather than forgetting it &mdash;
+      it starts working again as soon as a token of that name exists.</p>
+      <p>A token with no name cannot be paired durably, since there would
+      be nothing to match on in the next scene; name it in Owlbear first
+      and it becomes selectable.</p>
       <p>Camera setup, calibration, the video feed and the timing readout
       are all in the <b>tracker dashboard</b>, not in this panel.</p>
     </details>

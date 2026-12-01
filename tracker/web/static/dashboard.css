@@ -39,3 +39,22 @@ pre { white-space: pre-wrap; }
                 font-size: 0.85rem; }
 .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
         font-size: 0.78rem; white-space: pre-wrap; }
+
+/* Token Names: one row per marker id. Laid out as a grid rather than
+   flex so the inputs line up regardless of how wide the id label is. */
+.name-row {
+  display: grid;
+  grid-template-columns: 4.5em 1fr auto;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 0;
+}
+.name-row .name-id { color: #9a9aa5; font-weight: 600; }
+.name-row input { margin: 0; }
+.name-row .name-seen {
+  font-size: 11px;
+  color: #6a6a76;
+  min-width: 5.5em;
+  text-align: right;
+}
+.name-row .name-seen.live { color: #8fd98f; }

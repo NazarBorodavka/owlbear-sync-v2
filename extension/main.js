@@ -14,7 +14,31 @@
  */
 import OBR from "https://cdn.jsdelivr.net/npm/@owlbear-rodeo/sdk@3.1.0/+esm";
 
-const METADATA_KEY = "com.physicaltokentracker/mapping";
+// Pairing lives in ROOM metadata, keyed marker id -> token NAME.
+//
+// It used to be scene metadata keyed marker id -> item ID, and that was
+// wrong in three separate ways, each of which on its own loses the
+// mapping:
+//
+//   - Item ids are per-scene. Opening a different scene could never
+//     match any stored id, so the pairing was dead on arrival in every
+//     scene but the one it was made in.
+//   - Scene metadata is per-scene too, so the pairing did not even
+//     travel to the next scene to be matched.
+//   - Worst, a pruner removed any entry whose id was missing from the
+//     current scene and PERSISTED that. So loading a scene -- or any
+//     transient items-changed event before the scene had populated --
+//     silently deleted the lot. That is the "mapping is not persistent"
+//     report, and the same wipe is why tokens stopped syncing while the
+//     detector could still see them: the extension had nothing left to
+//     push to.
+//
+// Keying by name and storing it on the ROOM fixes all three: a name is
+// stable across scenes, the room outlives any scene, and resolution is
+// recomputed from whatever items exist rather than remembered.
+const ROOM_MAPPING_KEY = "com.physicaltokentracker/mappingByName";
+// Read only, for a one-time migration off the old location.
+const LEGACY_SCENE_MAPPING_KEY = "com.physicaltokentracker/mapping";
 // Only used against a server too old to support /api/tokens?since= --
 // the normal path is streamLoop(), which follows the tracker frame by
 // frame and needs no interval at all. Kept so a mismatched
@@ -28,6 +52,22 @@ const STREAM_WAIT_S = 5;
 // Fallback sample period, used only until two samples have arrived and
 // the real one can be measured.
 const DEFAULT_SAMPLE_MS = 100;
+// A leg is given slightly longer than the measured sample period.
+//
+// Sized exactly, any sample arriving even a millisecond late leaves the
+// token parked on the end of its leg until the next one lands -- a
+// micro-stall per sample, which at 10fps is a visible stutter rather
+// than a smooth glide. The tracker's frame period is not constant (it
+// moves with scene load), so "late" is the normal case, not the
+// exception. 20% headroom means the token is still travelling when the
+// next leg replaces it, at the cost of running about that much behind.
+const LEG_HEADROOM = 1.2;
+// While a token is moving, the deadband drops to this fraction of its
+// resting value. See acceptReading.
+const MOVING_DEADBAND_FRAC = 0.25;
+// Consecutive near-stationary samples before a token counts as at rest
+// again and the full deadband is re-armed.
+const STILL_SAMPLES_TO_REST = 3;
 // A step larger than this is not a hand moving a mini; it is a
 // lift-and-place or a re-acquisition. Interpolated, those would slide
 // the token across everything in between. 150mm is well above what
@@ -45,7 +85,11 @@ const MIN_MOVE_SCENE_UNITS = 0.5;
 
 let trackerUrl = localStorage.getItem("trackerUrl") || "";
 let trackerAuth = localStorage.getItem("trackerAuth") || "";   // "user:pass", base64'd on use
-let mapping = {};              // physicalId (string) -> OBR item id
+// marker id (string) -> token NAME. Durable; lives in room metadata.
+let mappingByName = {};
+// marker id (string) -> OBR item id. Derived, never stored: recomputed
+// from mappingByName and the names of whatever is in the scene now.
+let mapping = {};
 let sceneItemsCache = [];
 let virtualTokens = [];
 let latestPhysicalTokens = [];
@@ -129,12 +173,71 @@ async function apiFetch(path, options = {}) {
 // ---------------------------------------------------------------------
 async function loadMapping() {
   try {
-    const meta = await OBR.scene.getMetadata();
-    mapping = meta[METADATA_KEY] || {};
+    const meta = await OBR.room.getMetadata();
+    mappingByName = { ...(meta[ROOM_MAPPING_KEY] || {}) };
   } catch (e) {
-    console.error("Failed to load token mapping from scene metadata:", e);
-    mapping = {};
+    console.error("Failed to load token pairing from room metadata:", e);
+    mappingByName = {};
   }
+  await migrateLegacySceneMapping();
+  resolveMapping();
+}
+
+// One-time lift of a pairing made by an older build, which stored item
+// ids in scene metadata. Converted to names while the scene that owns
+// those ids is still open -- after that the ids are meaningless and the
+// pairing is unrecoverable, so this is the only chance to keep it.
+async function migrateLegacySceneMapping() {
+  let legacy;
+  try {
+    const sceneMeta = await OBR.scene.getMetadata();
+    legacy = sceneMeta[LEGACY_SCENE_MAPPING_KEY];
+  } catch (e) {
+    return;                       // no scene open; nothing to migrate
+  }
+  if (!legacy || typeof legacy !== "object") return;
+  let changed = false;
+  for (const [markerId, itemId] of Object.entries(legacy)) {
+    if (mappingByName[markerId]) continue;        // newer pairing wins
+    const item = sceneItemsCache.find((i) => i.id === itemId);
+    const name = item && itemName(item);
+    if (name) {
+      mappingByName[markerId] = name;
+      changed = true;
+    }
+  }
+  if (changed) {
+    console.info("Migrated token pairing from scene ids to room names.");
+    saveMappingDebounced();
+  }
+}
+
+// An item's display name. Owlbear tokens carry both a plain `name` and,
+// for text items, `text.plainText`; the mapping UI and the tracker both
+// mean "what it is called on screen", so prefer whichever is set.
+function itemName(item) {
+  return (item.text && item.text.plainText) || item.name || "";
+}
+
+// Recomputes marker id -> item id from the durable name pairing and
+// whatever items the scene currently holds.
+//
+// Derived rather than stored, which is the key change: a name that
+// matches nothing right now simply does not resolve this frame, and
+// resolves again the moment a matching token exists. Nothing is ever
+// deleted on the strength of a scene not having loaded yet.
+function resolveMapping() {
+  const byName = new Map();
+  for (const vt of virtualTokens) {
+    const n = itemName(vt).trim().toLowerCase();
+    if (n && !byName.has(n)) byName.set(n, vt.id);   // first wins
+  }
+  const next = {};
+  for (const [markerId, name] of Object.entries(mappingByName)) {
+    const id = byName.get(String(name).trim().toLowerCase());
+    if (id) next[markerId] = id;
+  }
+  mapping = next;
 }
 
 let _saveTimer = null;
@@ -144,9 +247,9 @@ function saveMappingDebounced() {
   if (_saveTimer) clearTimeout(_saveTimer);
   _saveTimer = setTimeout(async () => {
     try {
-      await OBR.scene.setMetadata({ [METADATA_KEY]: mapping });
+      await OBR.room.setMetadata({ [ROOM_MAPPING_KEY]: mappingByName });
     } catch (e) {
-      console.error("Failed to persist token mapping:", e);
+      console.error("Failed to persist token pairing:", e);
     }
   }, 300);
 }
@@ -154,10 +257,23 @@ function saveMappingDebounced() {
 // ---------------------------------------------------------------------
 // Scene item tracking
 // ---------------------------------------------------------------------
-OBR.onReady(async () => {
-  isReady = true;
-  setStatus("Loading scene...", "ready");
-
+// Everything that depends on a scene actually being open. Called on
+// startup if one already is, and again on every scene change.
+//
+// OBR.onReady fires when the EXTENSION is ready, which is not the same
+// as a scene being ready -- reading scene state there races the scene
+// load and quietly comes back empty, which is how the pairing used to be
+// read as {} and then saved over the real one. OBR.scene.isReady() and
+// onReadyChange are the actual signal.
+async function onSceneReady() {
+  try {
+    const items = await OBR.scene.items.getItems();
+    cacheItems(items);
+  } catch (e) {
+    console.error("Initial scene items fetch failed:", e);
+  }
+  // After the items are in hand, so the legacy id->name migration has
+  // something to resolve ids against.
   await loadMapping();
   try {
     const meta = await OBR.scene.getMetadata();
@@ -165,41 +281,69 @@ OBR.onReady(async () => {
   } catch (e) {
     console.error("Could not load the stored projector view:", e);
   }
+  resolveMapping();
+  renderMappingUI();
+  describeProjector();
+}
+
+function cacheItems(items) {
+  sceneItemsCache = items;
+  virtualTokens = items.filter(
+    (item) => item.layer === "CHARACTER" || item.layer === "MOUNT");
+  // Names may have changed, so the derived pairing has to be rebuilt.
+  resolveMapping();
+}
+
+OBR.onReady(async () => {
+  isReady = true;
+  setStatus("Loading scene...", "ready");
+
   watchSyncView();
 
   OBR.scene.items.onChange((items) => {
-    sceneItemsCache = items;
-    virtualTokens = items.filter(
-      (item) => item.layer === "CHARACTER" || item.layer === "MOUNT"
-    );
+    cacheItems(items);
     renderMappingUI();
   });
 
+  // The durable pairing is room state, so another client (or another
+  // browser tab) changing it should be picked up here rather than only
+  // on reload.
+  OBR.room.onMetadataChange((meta) => {
+    const incoming = meta[ROOM_MAPPING_KEY];
+    if (incoming && typeof incoming === "object") {
+      mappingByName = { ...incoming };
+      resolveMapping();
+      renderMappingUI();
+    }
+  });
+
+  // Re-run the scene-dependent setup on every scene change: this is what
+  // makes a newly opened scene pair itself up by name.
+  OBR.scene.onReadyChange((ready) => {
+    if (ready) onSceneReady().catch((e) => console.error(e));
+  });
   try {
-    const items = await OBR.scene.items.getItems();
-    sceneItemsCache = items;
-    virtualTokens = items.filter(
-      (item) => item.layer === "CHARACTER" || item.layer === "MOUNT"
-    );
+    if (await OBR.scene.isReady()) await onSceneReady();
   } catch (e) {
-    console.error("Initial scene items fetch failed:", e);
+    console.error("Could not determine scene readiness:", e);
   }
 
-  // A mapped item can be deleted from the scene by the DM at any time --
-  // drop its mapping entry rather than silently updating nothing forever
-  // (which looked, from the UI, like the physical token had simply
-  // stopped being tracked).
-  OBR.scene.items.onChange((items) => {
-    const liveIds = new Set(items.map((i) => i.id));
-    let changed = false;
-    for (const [physId, itemId] of Object.entries(mapping)) {
-      if (!liveIds.has(itemId)) {
-        delete mapping[physId];
-        changed = true;
-      }
-    }
-    if (changed) saveMappingDebounced();
-  });
+  // There is deliberately NO pruner here any more.
+  //
+  // The previous version deleted any pairing whose item id was absent
+  // from the current scene and persisted that deletion, reasoning that
+  // the GM must have deleted the token. But "absent from the current
+  // scene" is also true while a scene is still loading, and true for
+  // every entry the moment a DIFFERENT scene opens -- so the pairing was
+  // routinely wiped by ordinary use, which is both the lost-mapping
+  // report and the reason syncing stopped while the camera still saw
+  // everything.
+  //
+  // Nothing needs pruning now: mapping is derived by resolveMapping()
+  // from names each time the scene changes, so a token that really has
+  // been deleted simply stops resolving, and one that comes back -- or
+  // appears in the next scene under the same name -- starts resolving
+  // again on its own.
 
   wireUi();
   // Restore BOTH saved fields. trackerAuth was being written to
@@ -227,15 +371,23 @@ OBR.onReady(async () => {
 // fixing. /api/tokens?since=&wait= blocks server-side until there is
 // genuinely something new, so this loop runs at the frame rate without
 // knowing what the frame rate is.
-let streamStop = false;
-let streamRunning = false;
+// Generation token rather than a running/stop flag pair.
+//
+// With a boolean pair, whether a restart leaves a loop running depends on
+// where the old loop happened to be when stop was called: if it was
+// mid-fetch it keeps going, and if it had just exited it cleared the
+// "running" flag after the new start had already declined to begin.
+// There is an ordering in which both loops end up stopped and syncing
+// dies silently with the camera still connected -- which is one of the
+// candidates for the reported stall. A generation counter has no such
+// ordering: exactly the newest loop runs, and every older one exits the
+// next time it looks.
+let streamGen = 0;
 
-async function streamLoop() {
-  if (streamRunning) return;
-  streamRunning = true;
+async function streamLoop(myGen) {
   let seq = -1;
   let backoffMs = 0;
-  while (!streamStop) {
+  while (myGen === streamGen) {
     try {
       const data = await apiFetch(
         `/api/tokens?since=${seq}&wait=${STREAM_WAIT_S}`);
@@ -263,17 +415,17 @@ async function streamLoop() {
       await new Promise((r) => setTimeout(r, backoffMs));
     }
   }
-  streamRunning = false;
 }
 
 function startPolling() {
   stopPolling();
-  streamStop = false;
-  streamLoop();
+  streamLoop(++streamGen);
 }
 
 function stopPolling() {
-  streamStop = true;
+  // Invalidates every in-flight loop; the next one to come back from its
+  // await sees a changed generation and returns.
+  streamGen++;
   if (pollTimer) clearInterval(pollTimer);
   pollTimer = null;
   if (pushTimer) clearInterval(pushTimer);
@@ -281,6 +433,7 @@ function stopPolling() {
   sampleIntervalMs = 0;
   lastSampleAt = 0;
   segment = {};
+  motionState = {};
 }
 
 // One frame's worth of tracker data. Errors are handled by streamLoop,
@@ -312,20 +465,39 @@ async function onSample(data) {
 // automatically. This never overrides an EXISTING mapping (manual or
 // previously auto-matched), only fills gaps -- same non-destructive
 // behaviour v1 had, just now actually persisted afterward.
+// Pairs a marker to a scene token whose name matches the name the
+// TRACKER has for that marker.
+//
+// This is what makes a new scene work with no setup: name the marker
+// once in the tracker dashboard (it is stored there, not in any scene),
+// give the token the same name, and every scene from then on pairs
+// itself. Opening a fresh scene with a token called "Aragorn" picks up
+// marker 4 again without the GM touching the panel.
+//
+// It never overrides a pairing already recorded -- manual choices and
+// earlier matches win, so this only ever fills gaps.
 function autoMatchByName() {
   let changed = false;
+  const haveName = new Set(
+    Object.values(mappingByName).map((n) => String(n).trim().toLowerCase()));
   for (const pt of latestPhysicalTokens) {
     const key = String(pt.marker_id);
-    if (mapping[key] || !pt.name) continue;
+    if (mappingByName[key] || !pt.name) continue;
+    const want = String(pt.name).trim().toLowerCase();
+    // Do not hand two markers the same token.
+    if (haveName.has(want)) continue;
     const match = virtualTokens.find(
-      (vt) => (vt.text && vt.text.plainText === pt.name) || vt.name === pt.name
-    );
+      (vt) => itemName(vt).trim().toLowerCase() === want);
     if (match) {
-      mapping[key] = match.id;
+      mappingByName[key] = itemName(match);
+      haveName.add(want);
       changed = true;
     }
   }
-  if (changed) saveMappingDebounced();
+  if (changed) {
+    resolveMapping();
+    saveMappingDebounced();
+  }
 }
 
 // ---------------------------------------------------------------------
@@ -362,6 +534,8 @@ let pushTimer = null;
 // has run anywhere from 4 to 20fps across this project's life).
 let sampleIntervalMs = 0;
 let lastSampleAt = 0;
+// marker id -> { moving: bool, still: int } for the deadband hysteresis.
+let motionState = {};
 
 function noteSampleArrived() {
   const now = performance.now();
@@ -443,6 +617,49 @@ async function mmToScene(xMm, yMm, ctx) {
   return { x: xMm * ctx.pxPerMm, y: yMm * ctx.pxPerMm };
 }
 
+// Does this reading count as movement?
+//
+// The deadband exists to stop a token twitching on measurement noise
+// while it sits untouched. Applied as one flat threshold, though, it
+// also throttles genuine SLOW movement: a mini nudged a millimetre at a
+// time is held until the accumulated distance finally clears the gate
+// and then jumps the whole way at once -- the opposite of smooth, and
+// a real part of the remaining jerkiness.
+//
+// So the threshold is hysteretic. At rest it is the full deadband, which
+// is what suppresses jitter. Once a token is established as moving it
+// drops to a quarter of that, so slow drags flow through, and it only
+// re-arms after several consecutive near-stationary samples. A Schmitt
+// trigger, in other words: a different threshold for starting to move
+// than for being considered stopped.
+function acceptReading(key, pt, prev) {
+  if (!prev) return true;                    // first sight: always take it
+  if (!(deadbandMm > 0)) return true;        // feature off
+  const st = motionState[key] || (motionState[key] = { moving: false, still: 0 });
+  const d = Math.hypot(pt.x_mm - prev.x, pt.y_mm - prev.y);
+  const gate = st.moving ? deadbandMm * MOVING_DEADBAND_FRAC : deadbandMm;
+
+  if (d >= gate) {
+    st.moving = true;
+    // Only genuinely small steps count toward settling, so a slow drag
+    // does not accidentally decay into "at rest" mid-movement.
+    st.still = d < deadbandMm ? st.still + 1 : 0;
+    if (st.still >= STILL_SAMPLES_TO_REST) {
+      st.moving = false;
+      st.still = 0;
+    }
+    return true;
+  }
+
+  // Under the gate: not movement.
+  st.still = Math.min(st.still + 1, STILL_SAMPLES_TO_REST);
+  if (st.still >= STILL_SAMPLES_TO_REST) {
+    st.moving = false;
+    st.still = 0;
+  }
+  return false;
+}
+
 // Called from the poll: records WHERE each token is, and does not touch
 // the scene. Separating "what the camera says" from "what gets drawn"
 // is what lets the two run at different rates -- the tracker reports at
@@ -462,11 +679,10 @@ function updateTargets() {
     if (pt.coasting) continue;
     const key = String(pt.marker_id);
     const prev = targetMm[key];
-    if (prev && deadbandMm > 0 &&
-        Math.hypot(pt.x_mm - prev.x, pt.y_mm - prev.y) < deadbandMm) {
-      // Inside the deadband: hold position, but still let a rename
-      // through -- suppressing jitter should not suppress a new name.
-      prev.name = pt.name;
+    if (!acceptReading(key, pt, prev)) {
+      // Held by the deadband. Still let a rename through -- suppressing
+      // jitter should not suppress a new name.
+      if (prev) prev.name = pt.name;
       continue;
     }
     targetMm[key] = { x: pt.x_mm, y: pt.y_mm, name: pt.name };
@@ -485,7 +701,7 @@ function updateTargets() {
         fromX: at.x, fromY: at.y,
         toX: pt.x_mm, toY: pt.y_mm,
         startAt: performance.now(),
-        durMs: sampleIntervalMs || DEFAULT_SAMPLE_MS,
+        durMs: (sampleIntervalMs || DEFAULT_SAMPLE_MS) * LEG_HEADROOM,
       };
     }
   }
@@ -1128,8 +1344,11 @@ function describeAnchor() {
 function mappingSignature() {
   return JSON.stringify([
     latestPhysicalTokens.map((t) => [t.marker_id, t.name]),
-    virtualTokens.map((v) => [v.id, v.text?.plainText || v.name]),
-    mapping,
+    virtualTokens.map((v) => [v.id, itemName(v)]),
+    // The durable pairing, not the derived one: a name that resolves to
+    // a different id tells the operator nothing, but a changed NAME is a
+    // real change to what the row says.
+    mappingByName,
   ]);
 }
 let _renderedSignature = null;
@@ -1164,6 +1383,12 @@ function renderMappingUI() {
     const label = document.createElement("span");
     label.className = "mapping-label";
     label.textContent = pt.name || `#${pt.marker_id}`;
+    // The name comes from the tracker, so say where to change it rather
+    // than leaving a bare id looking like something to fix here.
+    label.title = pt.name
+      ? `Marker ${pt.marker_id}, named "${pt.name}" in the tracker dashboard`
+      : `Marker ${pt.marker_id} has no name yet -- set one in the tracker `
+        + `dashboard and it will pair up by itself`;
     row.appendChild(label);
 
     const select = document.createElement("select");
@@ -1171,16 +1396,44 @@ function renderMappingUI() {
     none.value = "";
     none.textContent = "(unmapped)";
     select.appendChild(none);
+
+    // Options are keyed by NAME, because that is what gets stored. An
+    // unnamed token cannot be paired durably -- there would be nothing
+    // to match on in the next scene -- so it is offered but disabled,
+    // with the reason visible rather than the row just not working.
+    const seen = new Set();
     for (const vt of virtualTokens) {
+      const n = itemName(vt).trim();
       const opt = document.createElement("option");
-      opt.value = vt.id;
-      opt.textContent = vt.text?.plainText || vt.name || vt.id.slice(0, 8);
+      if (!n) {
+        opt.value = "";
+        opt.textContent = `(unnamed ${vt.id.slice(0, 6)}) -- name it first`;
+        opt.disabled = true;
+      } else if (seen.has(n.toLowerCase())) {
+        continue;                  // duplicate name; first one already listed
+      } else {
+        seen.add(n.toLowerCase());
+        opt.value = n;
+        opt.textContent = n;
+      }
       select.appendChild(opt);
     }
-    select.value = mapping[key] || "";
+
+    const chosen = mappingByName[key];
+    // A stored name whose token is not in this scene stays selected and
+    // is marked, rather than silently resetting to (unmapped) -- the
+    // pairing is still real, it just has nothing to drive right now.
+    if (chosen && !seen.has(String(chosen).trim().toLowerCase())) {
+      const ghost = document.createElement("option");
+      ghost.value = String(chosen);
+      ghost.textContent = `${chosen} -- not in this scene`;
+      select.appendChild(ghost);
+    }
+    select.value = chosen ? String(chosen) : "";
     select.addEventListener("change", () => {
-      if (select.value) mapping[key] = select.value;
-      else delete mapping[key];
+      if (select.value) mappingByName[key] = select.value;
+      else delete mappingByName[key];
+      resolveMapping();
       saveMappingDebounced();
     });
     row.appendChild(select);

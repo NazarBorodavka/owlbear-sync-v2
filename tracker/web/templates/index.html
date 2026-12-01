@@ -150,6 +150,20 @@
     </section>
 
     <section class="card">
+      <h2>Token Names</h2>
+      <p class="hint">
+        A persistent name per marker ID, stored here on the tracker rather
+        than in any one Owlbear scene. This is what the Owlbear extension
+        matches against to find the right token: name a marker here, give
+        the scene token the same name, and the two pair up by themselves
+        in every scene from then on &mdash; including new scenes and after
+        a browser refresh.
+      </p>
+      <div id="nameList"></div>
+      <p id="namesResult" class="hint"></p>
+    </section>
+
+    <section class="card">
       <h2>Live Tokens</h2>
       <table id="tokenTable">
         <thead><tr><th>ID</th><th>Name</th><th>Position (mm)</th><th>Age (s)</th></tr></thead>
