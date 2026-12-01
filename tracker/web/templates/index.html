@@ -82,19 +82,25 @@
         <button id="calibratePlayareaBtn">Calibrate</button>
         <button id="clearPlayareaBtn" class="secondary">Clear</button>
       </div>
-      <div class="row">
-        <button id="rotatePlayareaBtn" class="secondary">Rotate 180&deg;</button>
-      </div>
+      <label class="inline-check">
+        <input id="flip180Toggle" type="checkbox" checked />
+        camera faces opposite the projector (half-turn the coordinates)
+      </label>
       <p class="hint">
-        Use <b>Rotate 180&deg;</b> if token positions come out inverted on
-        both axes &mdash; that means the camera faces the opposite way
-        round from the projector, so the corner clicked first is the far
-        corner rather than the near one. This re-orders the stored corners
-        instead of flipping signs downstream, so the rectified preview and
-        the reported coordinates stay in agreement. Press it twice to get
-        back. A camera mounted <i>sideways</i> is not this &mdash; that
-        needs recalibrating, since a quarter turn also swaps width for
-        height.
+        <b>Leave this on for this table.</b> The camera is mounted facing
+        the opposite way round from the projector, so the corner that
+        looks top-left to the camera is the far corner from where you and
+        the projector see the table. Without the half-turn every reported
+        position comes out inverted on both axes.
+      </p>
+      <p class="hint">
+        It applies to the next <b>Calibrate</b>, and toggling it also
+        re-derives the current calibration straight away. The corners you
+        clicked are never rewritten &mdash; the orientation is stored
+        alongside them, so this stays readable rather than something you
+        have to deduce from whether the positions look right. A camera
+        mounted <i>sideways</i> is a different problem: a quarter turn
+        also swaps width for height, so that needs recalibrating.
       </p>
       <p id="playareaResult" class="hint"></p>
     </section>

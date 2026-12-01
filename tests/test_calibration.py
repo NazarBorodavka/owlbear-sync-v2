@@ -18,6 +18,7 @@ from tracker.vision.codebook import load_codebook
 from tracker.vision import simulate as sim
 from tracker.vision.calibration.store import CalibrationStore
 from tracker.vision.calibration.session import CalibrationSession
+from tracker.vision.calibration.playarea import PlayAreaCalibration
 
 GEOM = RingGeometry()
 CB = load_codebook(n_ids=6)
@@ -137,54 +138,98 @@ def test_detector_calibration_and_pipeline_build():
     print("  all three calibration stages survive a fresh session reload together")
 
 
-def test_rotate_playarea_180_inverts_both_axes():
-    """The symptom this exists for: every reported position comes out with
-    both axes inverted, because the camera faces the opposite way round
-    from the projector so the first corner clicked is the FAR corner.
+def test_playarea_flip_orients_the_metric_frame():
+    """The symptom this exists for: every reported position comes out
+    with both axes inverted, because the camera is mounted facing the
+    opposite way round from the projector, so the corner that looks
+    top-left to the camera is the far corner from where the operator and
+    the projector see the table.
 
     Checked as a round trip through the homography rather than by
-    inspecting the corner list, because the corner list is an
+    inspecting corner order, because the corner list is an
     implementation detail and the millimetre frame is the contract.
     """
-    data_dir = "/tmp/v2_rotate_test"
+    data_dir = "/tmp/v2_flip_test"
     shutil.rmtree(data_dir, ignore_errors=True)
     os.makedirs(data_dir)
     s = CalibrationSession(data_dir, geom=RingGeometry(),
                            codebook=load_codebook(n_ids=6))
     W_MM, H_MM, PPM = 905.0, 510.0, 3.5
-    s.calibrate_playarea([[0, 0], [100, 0], [100, 60], [0, 60]],
-                         W_MM, H_MM, PPM, already_undistorted=True)
+    CORNERS = [[0, 0], [100, 0], [100, 60], [0, 60]]
 
     def cam_to_mm(x, y):
         q = s.playarea.H @ np.array([x, y, 1.0])
         q /= q[2]
         return q[0] / PPM, q[1] / PPM
 
-    before = cam_to_mm(0.0, 0.0)
-    assert abs(before[0]) < 1.0 and abs(before[1]) < 1.0, before
+    # A NEW calibration is flipped by default: that is the mounting this
+    # installation has, so it should need no corrective step.
+    s.calibrate_playarea(CORNERS, W_MM, H_MM, PPM, already_undistorted=True)
+    assert s.playarea.flip_180 is True, "a fresh calibration should be flipped"
+    far = cam_to_mm(0.0, 0.0)
+    assert abs(far[0] - W_MM) < 1.5 and abs(far[1] - H_MM) < 1.5, far
 
-    s.rotate_playarea_180()
-    after = cam_to_mm(0.0, 0.0)
-    assert abs(after[0] - W_MM) < 1.5 and abs(after[1] - H_MM) < 1.5, after
+    # ...and asking for it unflipped gives the raw camera orientation.
+    s.calibrate_playarea(CORNERS, W_MM, H_MM, PPM, already_undistorted=True,
+                         flip_180=False)
+    near = cam_to_mm(0.0, 0.0)
+    assert abs(near[0]) < 1.0 and abs(near[1]) < 1.0, near
 
-    # Half a turn is its own inverse applied twice -- so the operator who
-    # presses it by mistake can press it again rather than recalibrating.
-    s.rotate_playarea_180()
-    again = cam_to_mm(0.0, 0.0)
-    assert abs(again[0]) < 1.0 and abs(again[1]) < 1.0, again
+    # The flag is settable on an existing calibration, and idempotent --
+    # unlike the toggle action it replaced, setting it twice is the same
+    # as setting it once.
+    s.set_playarea_flip(True)
+    once = cam_to_mm(0.0, 0.0)
+    s.set_playarea_flip(True)
+    twice = cam_to_mm(0.0, 0.0)
+    assert abs(once[0] - twice[0]) < 1e-6 and abs(once[1] - twice[1]) < 1e-6
+    assert abs(once[0] - W_MM) < 1.5 and abs(once[1] - H_MM) < 1.5
 
-    # It must be a ROTATION, not a reflection: the centre is a fixed
-    # point, and that is also why a test that only checked the centre
-    # (as extension/anchor_math.test.mjs does) could never have caught
-    # the inversion this fixes.
-    s.rotate_playarea_180()
-    mid_before = cam_to_mm(50.0, 30.0)
-    s.rotate_playarea_180()
-    mid_after = cam_to_mm(50.0, 30.0)
-    assert abs(mid_before[0] - mid_after[0]) < 1.5, (mid_before, mid_after)
-    assert abs(mid_before[1] - mid_after[1]) < 1.5, (mid_before, mid_after)
-    print("  rotate_playarea_180 inverts both axes, is its own inverse, "
-          "and holds the centre fixed")
+    # Clicked corners are never rewritten: the flag carries the
+    # orientation, so corners_px keeps meaning "what the operator
+    # clicked, in camera-image order".
+    assert np.allclose(s.playarea.corners_px, np.array(CORNERS, dtype=float))
+
+    # It is a ROTATION, not a reflection, so the centre is a fixed point.
+    # That is also why a test checking only the centre could never have
+    # caught the inversion this addresses.
+    mid_flipped = cam_to_mm(50.0, 30.0)
+    s.set_playarea_flip(False)
+    mid_plain = cam_to_mm(50.0, 30.0)
+    assert abs(mid_flipped[0] - mid_plain[0]) < 1.5
+    assert abs(mid_flipped[1] - mid_plain[1]) < 1.5
+
+    # Survives a reload.
+    s.set_playarea_flip(True)
+    s2 = CalibrationSession(data_dir, geom=RingGeometry(),
+                           codebook=load_codebook(n_ids=6))
+    assert s2.playarea.flip_180 is True, "the flag must round-trip to disk"
+
+    print("  play-area flip orients the metric frame, defaults on for new "
+          "calibrations, is idempotent and survives a reload")
+
+
+def test_playarea_without_the_flag_is_read_as_unflipped():
+    """Migration safety.
+
+    A calibration saved before flip_180 existed may already have been
+    corrected by hand -- by clicking the corners the other way round --
+    so defaulting the missing field to True would silently half-turn a
+    frame that was already right. Absent must therefore mean False, even
+    though a NEW calibration defaults to True.
+    """
+    legacy = {
+        "corners_px": [[0, 0], [100, 0], [100, 60], [0, 60]],
+        "width_mm": 905.0, "height_mm": 510.0, "px_per_mm": 3.5,
+    }
+    cal = PlayAreaCalibration.from_dict(legacy)
+    assert cal.flip_180 is False, "absent flip_180 must not change behaviour"
+    q = cal.H @ np.array([0.0, 0.0, 1.0])
+    q /= q[2]
+    assert abs(q[0]) < 4.0 and abs(q[1]) < 4.0, (q[0], q[1])
+    # And the field is written back out, so the ambiguity is one-time.
+    assert cal.to_dict()["flip_180"] is False
+    print("  a calibration saved without the flag keeps its old meaning")
 
 
 if __name__ == "__main__":
@@ -195,5 +240,6 @@ if __name__ == "__main__":
     test_lens_calibration_recovers_true_intrinsics()
     test_playarea_homography_roundtrip()
     test_detector_calibration_and_pipeline_build()
-    test_rotate_playarea_180_inverts_both_axes()
+    test_playarea_flip_orients_the_metric_frame()
+    test_playarea_without_the_flag_is_read_as_unflipped()
     print("\nall calibration tests passed")

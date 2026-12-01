@@ -326,9 +326,13 @@ def _register_routes(app):
         data = request.json or {}
         try:
             corners = data["corners"]
+            # Defaults to the mounting this installation actually has
+            # (camera facing opposite the projector), so a fresh
+            # calibration comes out the right way up without being asked.
             cal = app.runtime.session.calibrate_playarea(
                 corners, float(data["width_mm"]), float(data["height_mm"]),
-                float(data["px_per_mm"]))
+                float(data["px_per_mm"]),
+                flip_180=bool(data.get("flip_180", True)))
         except (KeyError, ValueError) as e:
             return jsonify({"error": f"missing or invalid field: {e}"}), 400
         if app.runtime.pipeline is not None:
@@ -353,19 +357,32 @@ def _register_routes(app):
         cal = PlayAreaCalibration(corners, width_mm, height_mm, px_per_mm)
         return jsonify(cal.coverage_summary(app.runtime.geom))
 
-    @app.route("/api/calibration/playarea/rotate180", methods=["POST"])
+    @app.route("/api/calibration/playarea/flip", methods=["POST"])
     @auth.login_required
-    def rotate_playarea():
-        """Half-turns the play area. For when positions come out with both
-        axes inverted because the camera faces the opposite way from the
-        projector. See CalibrationSession.rotate_playarea_180."""
+    def set_playarea_flip():
+        """Body: {"flip_180": true|false}.
+
+        Half-turns the metric frame relative to the clicked corners, for
+        when the camera faces the opposite way round from the projector --
+        which in this installation it permanently does, so this is on by
+        default for anything newly calibrated and this endpoint exists to
+        correct a calibration saved before the flag did.
+
+        Replaces an earlier rotate-by-180 action: a stated flag can be
+        read back and set to a known value, where a toggle action's
+        current effect could only be inferred from whether anyone
+        remembered how many times they had pressed it.
+        """
+        data = request.json or {}
+        if "flip_180" not in data:
+            return jsonify({"error": "missing field: flip_180"}), 400
         try:
-            cal = app.runtime.session.rotate_playarea_180()
+            cal = app.runtime.session.set_playarea_flip(bool(data["flip_180"]))
         except RuntimeError as e:
             return jsonify({"error": str(e)}), 400
         if app.runtime.pipeline is not None:
             app.runtime.rebuild_pipeline()
-        return jsonify({"ok": True, "corners": cal.corners_px.tolist(),
+        return jsonify({"ok": True, "flip_180": cal.flip_180,
                         **cal.coverage_summary(app.runtime.geom)})
 
     @app.route("/api/calibration/playarea", methods=["DELETE"])

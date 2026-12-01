@@ -73,56 +73,53 @@ class CalibrationSession:
 
     # ---- stage 2: play-area ----------------------------------------------
     def calibrate_playarea(self, corners_px, width_mm, height_mm, px_per_mm,
-                           already_undistorted=False, image_size=None):
+                           already_undistorted=False, image_size=None,
+                           flip_180=True):
         """corners_px are in RAW camera pixel coordinates by default (what
         an operator clicks on the live, un-rectified feed) and are run
         through the current lens calibration first, so play-area
         calibration always operates in undistorted space regardless of
         whether the operator clicked before or after lens calibration was
         run. Pass already_undistorted=True to skip that if the caller has
-        already done it."""
+        already done it.
+
+        flip_180 defaults TRUE because in this installation the camera is
+        permanently mounted facing the opposite way round from the
+        projector, so the metric frame has to be half-turned relative to
+        the corners as the camera sees them or every position comes out
+        inverted on both axes. It is a property of the mounting, so it is
+        the default rather than a correction to remember. See
+        PlayAreaCalibration for why it is a flag and not a reordering of
+        the corners.
+        """
         pts = np.asarray(corners_px, dtype=np.float64)
         if not already_undistorted and self.lens is not None:
             pts = self.lens.undistort_points(pts)
-        cal = PlayAreaCalibration(pts, width_mm, height_mm, px_per_mm)
+        cal = PlayAreaCalibration(pts, width_mm, height_mm, px_per_mm,
+                                  flip_180=flip_180)
         self.playarea = cal
         self._fused_key = None
         self.store.save("playarea", cal.to_dict())
         return cal
 
-    def rotate_playarea_180(self):
-        """Rotates the stored play area half a turn, in place.
+    def set_playarea_flip(self, flip_180):
+        """Sets the half-turn on the existing play area and re-derives.
 
-        The corner list is ordered top-left, top-right, bottom-right,
-        bottom-left and is mapped to (0,0), (W,0), (W,H), (0,H) by
-        _compute_homography -- so the corner the operator clicks FIRST is
-        what defines the origin of the millimetre frame. If the camera is
-        mounted the opposite way round from the projector (or the
-        operator simply started clicking from the far corner), every
-        reported position comes out with both axes inverted: a half-turn,
-        which reads as "mirrored in x and y".
+        Supersedes an earlier rotate-by-180 action that reordered the
+        stored corners. A flag is better than an action for the same
+        reason the default is True: the orientation is a fixed property
+        of how the camera is mounted, so it wants to be a stated,
+        inspectable, idempotent setting rather than something whose
+        current state can only be inferred from whether somebody
+        remembered to press a button an odd or even number of times.
 
-        Rotating the corner list by two fixes that at the source rather
-        than bolting a sign flip onto the reporting path. Everything
-        downstream -- millimetres, the rectified preview, the dashboard
-        overlay -- stays consistent with each other, because there is
-        still exactly one definition of the frame. A sign flip applied at
-        report time would instead leave the preview disagreeing with the
-        coordinates, which is the kind of split-brain that is painful to
-        debug six months later.
-
-        Deliberately 180 only. A quarter turn would also have to swap
-        width_mm with height_mm (and the output aspect with them), which
-        is a different and much more invasive operation; a camera mounted
-        sideways should be remounted or recalibrated.
+        corners_px is left exactly as the operator clicked it.
         """
         if self.playarea is None:
-            raise RuntimeError("play-area is not calibrated -- nothing to rotate")
-        c = self.playarea.corners_px
-        rotated = np.vstack([c[2], c[3], c[0], c[1]])
-        cal = PlayAreaCalibration(rotated, self.playarea.width_mm,
-                                  self.playarea.height_mm,
-                                  self.playarea.px_per_mm)
+            raise RuntimeError("play-area is not calibrated -- nothing to flip")
+        pa = self.playarea
+        cal = PlayAreaCalibration(pa.corners_px, pa.width_mm, pa.height_mm,
+                                  pa.px_per_mm, flip_180=bool(flip_180))
         self.playarea = cal
         self._fused_key = None
         self.store.save("playarea", cal.to_dict())
@@ -228,6 +225,10 @@ class CalibrationSession:
                 "calibrated": True,
                 "width_mm": self.playarea.width_mm, "height_mm": self.playarea.height_mm,
                 "px_per_mm": self.playarea.px_per_mm,
+                # Surfaced so the dashboard can show the orientation
+                # rather than leaving it to be inferred from whether
+                # positions look right.
+                "flip_180": self.playarea.flip_180,
                 **self.playarea.coverage_summary(self.geom),
             }
         else:

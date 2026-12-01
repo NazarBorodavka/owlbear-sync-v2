@@ -248,6 +248,8 @@ document.getElementById("areaWidthMm").addEventListener("input", updateScaleHint
 document.getElementById("areaHeightMm").addEventListener("input", updateScaleHint);
 setInterval(updateScaleHint, 1500);
 
+const flip180Toggle = document.getElementById("flip180Toggle");
+
 document.getElementById("calibratePlayareaBtn").addEventListener("click", async () => {
   if (corners.length !== 4) return alert("Click all 4 corners first");
   const widthMm = parseFloat(document.getElementById("areaWidthMm").value);
@@ -256,7 +258,11 @@ document.getElementById("calibratePlayareaBtn").addEventListener("click", async 
   try {
     const result = await api("/api/calibration/playarea", {
       method: "POST",
-      body: JSON.stringify({ corners: cornersToNative(), width_mm: widthMm, height_mm: heightMm, px_per_mm: pxPerMm }),
+      body: JSON.stringify({
+        corners: cornersToNative(),
+        width_mm: widthMm, height_mm: heightMm, px_per_mm: pxPerMm,
+        flip_180: flip180Toggle.checked,
+      }),
     });
     document.getElementById("playareaResult").textContent =
       `Calibrated: ${result.coverage_cm[0].toFixed(0)}x${result.coverage_cm[1].toFixed(0)}cm at ${result.px_per_mm.toFixed(1)}px/mm -- ${result.verdict}`;
@@ -271,19 +277,27 @@ document.getElementById("clearPlayareaBtn").addEventListener("click", async () =
   refreshStatus();
 });
 
-document.getElementById("rotatePlayareaBtn").addEventListener("click", async () => {
+flip180Toggle.addEventListener("change", async () => {
+  const want = flip180Toggle.checked;
   const out = document.getElementById("playareaResult");
-  out.textContent = "Rotating...";
+  out.textContent = "Applying orientation...";
   try {
-    const r = await api("/api/calibration/playarea/rotate180", { method: "POST" });
-    out.textContent = "Rotated 180 degrees. Corners are now "
-      + r.corners.map((c) => `(${c[0].toFixed(0)}, ${c[1].toFixed(0)})`).join(" ")
-      + ". Check a token near one corner of the table: it should now report "
-      + "from the same corner you are looking at.";
+    const r = await api("/api/calibration/playarea/flip", {
+      method: "POST",
+      body: JSON.stringify({ flip_180: want }),
+    });
+    flip180Toggle.checked = r.flip_180;
+    out.textContent = r.flip_180
+      ? "Coordinates are half-turned relative to the camera. Check a token "
+        + "near one corner: it should report from the corner you are "
+        + "looking at."
+      : "Coordinates follow the camera's own orientation.";
   } catch (e) {
-    out.textContent = `Rotate failed: ${e.message}`;
+    // There may be no calibration yet to re-derive; the checkbox still
+    // governs the next Calibrate, so leave it where the operator put it
+    // rather than snapping it back and looking broken.
+    out.textContent = `Orientation will apply on the next Calibrate (${e.message}).`;
   }
-  refreshStatus();
 });
 
 // ---------------------------------------------------------------------
@@ -467,6 +481,15 @@ async function refreshStatus() {
     setBadge("lensBadge", status.lens.calibrated, status.lens.calibrated ? `RMS ${status.lens.rms_error.toFixed(2)}px` : "not calibrated");
     setBadge("playareaBadge", status.playarea.calibrated,
       status.playarea.calibrated ? `${status.playarea.coverage_cm[0].toFixed(0)}x${status.playarea.coverage_cm[1].toFixed(0)}cm` : "not calibrated");
+    // Show the orientation the saved calibration ACTUALLY has, rather
+    // than leaving the checkbox on its markup default. A calibration
+    // saved before the flag existed reads as unflipped, and that needs
+    // to be visible rather than guessed at.
+    if (status.playarea.calibrated
+        && typeof status.playarea.flip_180 === "boolean"
+        && document.activeElement !== flip180Toggle) {
+      flip180Toggle.checked = status.playarea.flip_180;
+    }
     setBadge("detectorBadge", status.detector.calibrated,
       status.detector.calibrated
         ? `peak ${status.detector.min_peak.toFixed(3)} / margin ${status.detector.min_margin.toFixed(3)}`
