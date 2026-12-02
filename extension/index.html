@@ -121,15 +121,6 @@
 
   <section class="panel">
     <h3>Projector View</h3>
-    <label>Cast screen shape</label>
-    <select id="castAspect">
-      <option value="0">Same as this window</option>
-      <option value="1.77777778">16:9 &mdash; most projectors and TVs</option>
-      <option value="1.6">16:10</option>
-      <option value="1.33333333">4:3</option>
-      <option value="2.33333333">21:9</option>
-    </select>
-    <p id="castAspectStatus" class="hint"></p>
     <button id="syncProjectorBtn">Sync projector to this view</button>
     <button id="alignToProjectorBtn">Take this view back to the projector</button>
     <p id="projectorStatus" class="hint"></p>
@@ -164,21 +155,16 @@
       the old view, and tokens land in the wrong place. Use the button
       above instead; it does the same thing and keeps the two in
       step.</p>
-      <p><b>Cast screen shape</b> &mdash; the shape of the screen you are
-      casting to. Set it and token placement is corrected for it; leave
-      it on <b>Same as this window</b> if you are not casting, or if both
-      screens are the same shape.</p>
-      <p class="caution">This matters because casting adds the projector
-      as its own client, and sync view copies position and zoom between
-      clients but <i>not window size</i>. Nothing in Owlbear lets one
-      client read another's window, so without this the panel assumes
-      the cast screen is shaped like this one. When it is not, tokens are
-      perfectly placed down the middle of the screen and drift further
-      out towards the edges of whichever axis differs, while the other
-      axis stays exact &mdash; because both views share a centre and
-      differ only in how far they reach from it. A 16:10 laptop casting
-      to 16:9 is 11% too much height, which is nothing at the centre and
-      nearly 3cm at the top and bottom of a 510mm play area.</p>
+      <p class="caution">Positions are mapped with ONE scale for both
+      directions, about the centre of the view, so a millimetre across
+      the table is the same as a millimetre down it. Each axis used to be
+      stretched onto the window separately, which is only correct when
+      the window happens to be the same shape as the play area &mdash; a
+      16:10 screen against a 16:9 play area made vertical millimetres
+      11% too big, exact at the centre and worse towards the top and
+      bottom. If a window is a different shape from the play area, the
+      spare room now simply sits unused at the edges instead of
+      stretching anything.</p>
     </details>
   </section>
 

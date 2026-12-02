@@ -173,40 +173,6 @@ let playAreaMm = null;
 // client, not of the shared scene. Storing it in the scene would make the
 // host and the projector overwrite each other's choice.
 let positionAnchor = localStorage.getItem("positionAnchor") || "scene";
-// The shape of the screen Owlbear is CASTING to, as width/height, or 0
-// to assume it matches this window.
-//
-// Casting adds the projector as a real client with its own viewport.
-// Sync view copies position and zoom between clients but NOT window
-// size, and the SDK exposes no way to read another client's viewport --
-// Player carries id, connectionId, role, selection, name, color,
-// syncView and metadata, and nothing about its window. So the panel
-// assumes the cast window matches this one, and when it does not, every
-// token is out along whichever axis differs.
-//
-// Measured here: a 16:10 laptop casting to a 16:9 projector, the same
-// 1920px wide, so 1200px of height against 1080. That is 11.1% too much
-// height, which lands as zero error down the middle of the short side
-// and grows to 28mm at its edges, with the long side perfect -- exactly
-// the reported pattern. One number fixes it, and it is a number the
-// operator can read off the projector's spec sheet.
-let castAspect = parseFloat(localStorage.getItem("castAspect"));
-if (!isFinite(castAspect) || castAspect <= 0) castAspect = 0;
-
-// The largest rectangle of a given shape inside `rect`, same centre.
-//
-// Which axis gives way is decided by the shapes, not assumed: a wider
-// target loses height, a narrower one loses width. With the cast being
-// the wider of the two here it is the height that goes, which is why
-// horizontal placement was always right.
-function fitRectToAspect(rect, aspect) {
-  if (!rect || !(aspect > 0) || !(rect.w > 0) || !(rect.h > 0)) return rect;
-  const have = rect.w / rect.h;
-  if (Math.abs(have - aspect) < 1e-9) return rect;
-  const w = aspect > have ? rect.w : rect.h * aspect;
-  const h = aspect > have ? rect.w / aspect : rect.h;
-  return { x: rect.x + (rect.w - w) / 2, y: rect.y + (rect.h - h) / 2, w, h };
-}
 // Travel Mode: while true, positions are not pushed to the scene at all.
 // Deliberately NOT persisted -- leaving it on across a reload would look
 // exactly like a broken tracker, and it is meant to be held briefly while
@@ -838,10 +804,7 @@ async function refreshAnchorContext() {
     if (positionAnchor === "projector") {
       // While sync view is on the projector IS this view, so read it
       // live; otherwise use the rect frozen when sync stopped.
-      const own = syncViewActive ? await visibleSceneRect() : projectorRect;
-      // What the CAST shows, which is a centred crop of this window
-      // whenever the two screens are different shapes.
-      const rect = fitRectToAspect(own, castAspect);
+      const rect = syncViewActive ? await visibleSceneRect() : projectorRect;
       if (!rect) { anchorCtx = null; return; }
       if (syncViewActive) {
         // Keep the stored rect current the whole time sync is live, so
@@ -875,23 +838,49 @@ async function refreshAnchorContext() {
   }
 }
 
+// ONE scale for both axes, about the centre.
+//
+// This is the correction for the long-standing vertical misalignment,
+// and the reason it took so long to find is that it looked like a
+// calibration fault when it was arithmetic.
+//
+// Each axis used to be stretched onto the window independently --
+// xMm/widthMm * rect.w and yMm/heightMm * rect.h -- which is only right
+// when the window happens to be the same SHAPE as the play area. A
+// 16:10 window against a 16:9 play area gives x 1.1050e-3 and y
+// 1.2255e-3 scene units per mm: vertical exaggerated by 10.9%. The
+// horizontal always looked perfect because width is what effectively
+// set the scale, and the error grew from the top edge, so re-measuring
+// the play area could never fix it -- the play area was right.
+//
+// A projector does not stretch one axis more than the other, so neither
+// should this. One scale, chosen to FIT the play area inside the view,
+// placed about the view's centre -- which is also the point two synced
+// clients agree on, so a cast screen of a different shape still lines
+// up as long as the play area fits inside it.
+function fitScale(ctx, w, h) {
+  return Math.min(w / ctx.widthMm, h / ctx.heightMm);
+}
+
 async function mmToScene(xMm, yMm, ctx) {
   if (ctx.mode === "projector") {
-    // The projector maps its whole visible scene rect onto the play
-    // area, so a token's millimetres are just a fraction of that rect.
-    // No screen pixels in this path at all, which is what makes it
-    // independent of the projector window's pixel size.
+    const r = ctx.rect;
+    const s = fitScale(ctx, r.w, r.h);
     return {
-      x: ctx.rect.x + (xMm / ctx.widthMm) * ctx.rect.w,
-      y: ctx.rect.y + (yMm / ctx.heightMm) * ctx.rect.h,
+      x: r.x + r.w / 2 + (xMm - ctx.widthMm / 2) * s,
+      y: r.y + r.h / 2 + (yMm - ctx.heightMm / 2) * s,
     };
   }
   if (ctx.mode === "viewport") {
+    const s = fitScale(ctx, ctx.w, ctx.h);
     return OBR.viewport.inverseTransformPoint({
-      x: (xMm / ctx.widthMm) * ctx.w,
-      y: (yMm / ctx.heightMm) * ctx.h,
+      x: ctx.w / 2 + (xMm - ctx.widthMm / 2) * s,
+      y: ctx.h / 2 + (yMm - ctx.heightMm / 2) * s,
     });
   }
+  // Scene anchoring is already isotropic, and is anchored on the map
+  // ORIGIN rather than a view centre by definition -- it exists to be
+  // independent of what anyone is looking at.
   return { x: xMm * ctx.pxPerMm, y: yMm * ctx.pxPerMm };
 }
 
@@ -1319,14 +1308,7 @@ async function pushTick() {
     _rectRefreshInFlight = true;
     _lastRectRefreshAt = now;
     visibleSceneRect()
-      .then((r) => {
-        if (!r) return;
-        // projectorRect stays THIS window's rect, since that is what
-        // gets stored and re-read as the calibration; the cast's shape
-        // is applied on the way to the anchor, not baked into it.
-        projectorRect = r;
-        anchorCtx.rect = fitRectToAspect(r, castAspect);
-      })
+      .then((r) => { if (r) { anchorCtx.rect = r; projectorRect = r; } })
       .catch(() => {})
       .finally(() => { _rectRefreshInFlight = false; });
   }
@@ -1982,36 +1964,6 @@ async function alignThisViewToProjector(statusEl) {
       + `the projector's -- the two are not aligned.`;
 }
 
-async function describeCastAspect() {
-  const el = document.getElementById("castAspectStatus");
-  if (!el) return;
-  if (!(castAspect > 0)) {
-    el.textContent = "No correction: the cast screen is assumed to be the "
-      + "same shape as this window.";
-    return;
-  }
-  let own = null;
-  try { own = await visibleSceneRect(); } catch (e) { /* no scene yet */ }
-  if (!own || !playAreaMm) {
-    el.textContent = `Correcting for a ${castAspect.toFixed(3)}:1 cast screen.`;
-    return;
-  }
-  // Say what it is actually worth in millimetres on the table, since
-  // that is the thing the operator can check.
-  const fitted = fitRectToAspect(own, castAspect);
-  const [, heightMm] = playAreaMm;
-  const shrinkY = own.h > 0 ? 1 - fitted.h / own.h : 0;
-  const shrinkX = own.w > 0 ? 1 - fitted.w / own.w : 0;
-  const axis = shrinkY > shrinkX ? "vertical" : "horizontal";
-  const frac = Math.max(shrinkX, shrinkY);
-  const edge = (frac / (1 - frac)) * (heightMm / 2);
-  el.textContent = frac < 1e-6
-    ? "This window is already that shape, so no correction is needed."
-    : `Trimming ${(100 * frac).toFixed(1)}% off the ${axis} extent -- worth `
-      + `about ${edge.toFixed(0)}mm at the ${axis === "vertical"
-          ? "top and bottom" : "left and right"} edges, nothing at the centre.`;
-}
-
 function describeProjector(reason) {
   const el = document.getElementById("projectorStatus");
   if (!el) return;
@@ -2087,22 +2039,6 @@ function wireUi() {
       }
     });
   }
-
-  const castEl = document.getElementById("castAspect");
-  if (castEl) {
-    // Match by value rather than assuming an index, so reordering the
-    // list cannot silently select the wrong shape.
-    castEl.value = String(castAspect || 0);
-    if (castEl.selectedIndex < 0) castEl.value = "0";
-    castEl.addEventListener("change", () => {
-      castAspect = parseFloat(castEl.value) || 0;
-      localStorage.setItem("castAspect", String(castAspect));
-      describeCastAspect();
-      // Take effect now rather than on the next poll.
-      refreshAnchorContext().catch(() => {});
-    });
-  }
-  describeCastAspect();
 
   const backBtn = document.getElementById("alignToProjectorBtn");
   if (backBtn) {

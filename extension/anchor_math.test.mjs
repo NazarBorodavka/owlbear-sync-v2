@@ -11,8 +11,17 @@ const inverseTransformPoint = (p, vp) =>
   ({ x: p.x / vp.scale + vp.x, y: p.y / vp.scale + vp.y });
 
 const sceneAnchor = (pt) => ({ x: pt.x_mm * pxPerMm, y: pt.y_mm * pxPerMm });
-const viewportAnchor = (pt, vp) => inverseTransformPoint(
-  { x: (pt.x_mm / widthMm) * vw, y: (pt.y_mm / heightMm) * vh }, vp);
+// ONE scale for both axes, about the centre -- see fitScale in main.js.
+// Stretching each axis onto the window independently is only right when
+// the window is the same SHAPE as the play area, and silently
+// exaggerates one axis when it is not.
+const fitScale = (w, h) => Math.min(w / widthMm, h / heightMm);
+const viewportAnchor = (pt, vp) => {
+  const s = fitScale(vw, vh);
+  return inverseTransformPoint(
+    { x: vw / 2 + (pt.x_mm - widthMm / 2) * s,
+      y: vh / 2 + (pt.y_mm - heightMm / 2) * s }, vp);
+};
 
 const tok = { x_mm: 452.5, y_mm: 255 };   // dead centre of the play area
 // scale such that one 40mm cell spans 40mm of table: screen px per mm is
@@ -68,10 +77,13 @@ check("play-area centre maps to viewport centre",
 // size from the host's -- Owlbear's sync view copies position and scale
 // between clients, not window size.
 console.log("");
-const projectorAnchor = (pt, rect) => ({
-  x: rect.x + (pt.x_mm / widthMm) * rect.w,
-  y: rect.y + (pt.y_mm / heightMm) * rect.h,
-});
+const projectorAnchor = (pt, rect) => {
+  const s = fitScale(rect.w, rect.h);
+  return {
+    x: rect.x + rect.w / 2 + (pt.x_mm - widthMm / 2) * s,
+    y: rect.y + rect.h / 2 + (pt.y_mm - heightMm / 2) * s,
+  };
+};
 const visibleSceneRect = (vp, w, h) =>
   ({ x: vp.x, y: vp.y, w: w / vp.scale, h: h / vp.scale });
 
@@ -212,58 +224,65 @@ for (const [name, inv] of [
   }
 }
 
-// --- correcting for a differently shaped cast screen -------------------
-// Casting adds the projector as its own client. Sync view copies
-// position and zoom but NOT window size, and nothing in the SDK lets
-// one client read another's window -- Player carries no size at all. So
-// the panel assumes the cast screen is shaped like this one, and when
-// it is not, both views still share a CENTRE and differ only in reach:
-// the error is zero down the middle and grows towards the edges of
-// whichever axis differs, leaving the other exact.
+// --- one scale for both axes ------------------------------------------
+// The long-standing vertical misalignment was arithmetic, not
+// calibration. Each axis used to be stretched onto the window
+// independently, which is right only when the window is the same SHAPE
+// as the play area. A 16:10 window against a 16:9 play area made
+// millimetres 10.9% bigger vertically than horizontally -- and the
+// horizontal always looked perfect, because width is what effectively
+// set the scale, so re-measuring the play area could never fix it.
 {
-  const fit = (rect, aspect) => {
-    if (!rect || !(aspect > 0)) return rect;
-    const have = rect.w / rect.h;
-    if (Math.abs(have - aspect) < 1e-9) return rect;
-    const w = aspect > have ? rect.w : rect.h * aspect;
-    const h = aspect > have ? rect.w / aspect : rect.h;
-    return { x: rect.x + (rect.w - w) / 2, y: rect.y + (rect.h - h) / 2, w, h };
+  const PA = { w: 905, h: 510 };                    // 1.7745, i.e. 16:9
+  const iso = (rect, xMm, yMm) => {
+    const s = Math.min(rect.w / PA.w, rect.h / PA.h);
+    return { x: rect.x + rect.w / 2 + (xMm - PA.w / 2) * s,
+             y: rect.y + rect.h / 2 + (yMm - PA.h / 2) * s, s };
   };
-  const A169 = 16 / 9, A1610 = 16 / 10;
-  // This window: 16:10, as the laptop is.
-  const own = { x: 1000, y: 500, w: 1920, h: 1200 };
-  const cast = fit(own, A169);
+  const aniso = (rect, xMm, yMm) => ({
+    x: rect.x + (xMm / PA.w) * rect.w,
+    y: rect.y + (yMm / PA.h) * rect.h,
+  });
 
-  console.log(`  16:10 window ${own.w}x${own.h} -> 16:9 cast `
-            + `${cast.w}x${cast.h}`);
-  check("a wider cast screen loses HEIGHT, not width",
-        cast.w === own.w && cast.h < own.h);
-  check("and it is exactly the 16:9 of that width",
-        Math.abs(cast.h - own.w / A169) < 1e-9);
-  check("the centre is preserved, which is why the middle was always right",
-        Math.abs((cast.y + cast.h / 2) - (own.y + own.h / 2)) < 1e-9
-     && Math.abs((cast.x + cast.w / 2) - (own.x + own.w / 2)) < 1e-9);
+  // A 16:10 window, as the laptop has.
+  const win = { x: 0, y: 0, w: 1920, h: 1200 };
 
-  // The uncorrected error, in mm of a 510mm play area.
-  const heightMm = 510;
-  const yOf = (r, yMm) => r.y + (yMm / heightMm) * r.h;
-  const mmOff = (yMm) => (yOf(own, yMm) - yOf(cast, yMm)) / cast.h * heightMm;
-  console.log(`  uncorrected error: centre ${mmOff(255).toFixed(1)}mm, `
-            + `edges ${mmOff(0).toFixed(1)} / +${mmOff(510).toFixed(1)}mm`);
-  check("uncorrected, it is zero at the centre", Math.abs(mmOff(255)) < 1e-9);
-  check("and equal and opposite at the two edges",
-        Math.abs(mmOff(0) + mmOff(510)) < 1e-9 && Math.abs(mmOff(510)) > 20);
+  // THE property: a millimetre is the same distance whichever way it is
+  // measured. Walk the same 100mm across and down and compare.
+  const o = iso(win, 0, 0), ax = iso(win, 100, 0), ay = iso(win, 0, 100);
+  const dx = Math.hypot(ax.x - o.x, ax.y - o.y);
+  const dy = Math.hypot(ay.x - o.x, ay.y - o.y);
+  console.log(`  isotropic: 100mm across = ${dx.toFixed(4)}, down = ${dy.toFixed(4)}`);
+  check("100mm covers the same distance across as down", Math.abs(dx - dy) < 1e-9);
 
-  // The other direction must work too: a NARROWER cast loses width.
-  const tall = fit({ x: 0, y: 0, w: 1920, h: 1080 }, A1610);
-  check("a narrower cast screen loses WIDTH, not height",
-        tall.h === 1080 && Math.abs(tall.w - 1080 * A1610) < 1e-9);
+  const bo = aniso(win, 0, 0), bx = aniso(win, 100, 0), by = aniso(win, 0, 100);
+  const bdx = Math.hypot(bx.x - bo.x, bx.y - bo.y);
+  const bdy = Math.hypot(by.x - bo.x, by.y - bo.y);
+  console.log(`  the old mapping: across ${bdx.toFixed(4)}, down ${bdy.toFixed(4)}`
+            + `  -> vertical ${((bdy / bdx - 1) * 100).toFixed(1)}% too big`);
+  check("the old mapping really did exaggerate one axis", bdy / bdx > 1.10);
 
-  // Off, or already the right shape, must change nothing at all.
-  const same = fit(own, A1610);
-  check("a window already that shape is left alone",
-        same.w === own.w && same.h === own.h && same.x === own.x);
-  check("aspect 0 means no correction", fit(own, 0) === own);
+  // A window the SAME shape as the play area is unaffected either way,
+  // which is why this never showed up on a 16:9 screen.
+  const sq = { x: 0, y: 0, w: 1920, h: 1920 / (PA.w / PA.h) };
+  const q = iso(sq, 0, 0), qx = iso(sq, 100, 0), qy = iso(sq, 0, 100);
+  const qa = aniso(sq, 0, 0), qax = aniso(sq, 100, 0), qay = aniso(sq, 0, 100);
+  check("on a window shaped like the play area the two agree",
+        Math.abs((qx.x - q.x) - (qax.x - qa.x)) < 1e-6
+     && Math.abs((qy.y - q.y) - (qay.y - qa.y)) < 1e-6);
+
+  // The centre is the fixed point, which is why the middle of the table
+  // was always right and the error grew towards the edges.
+  const mid = iso(win, PA.w / 2, PA.h / 2);
+  check("the play-area centre lands at the view centre",
+        Math.abs(mid.x - (win.x + win.w / 2)) < 1e-9
+     && Math.abs(mid.y - (win.y + win.h / 2)) < 1e-9);
+
+  // And the play area fits: nothing is pushed outside the view.
+  const tl = iso(win, 0, 0), br = iso(win, PA.w, PA.h);
+  check("the whole play area fits inside the view",
+        tl.x >= win.x - 1e-9 && tl.y >= win.y - 1e-9
+     && br.x <= win.x + win.w + 1e-9 && br.y <= win.y + win.h + 1e-9);
 }
 
 console.log(fail ? `\n  ${fail} FAILED` : "\n  all anchor-math checks passed");
