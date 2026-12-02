@@ -92,13 +92,20 @@ const MOVING_DEADBAND_FRAC = 0.25;
 // Consecutive near-stationary samples before a token counts as at rest
 // again and the full deadband is re-armed.
 const STILL_SAMPLES_TO_REST = 3;
-// A step larger than this is not a hand moving a mini; it is a
-// lift-and-place or a re-acquisition. Interpolated, those would slide
-// the token across everything in between. 150mm is well above what
-// continuous motion produces between samples -- a brisk 500mm/s drag
-// covers ~50mm at 10fps -- so real drags stay smooth and only genuine
-// relocations snap.
+// Below this, a step is always animated and the speed test below is not
+// even consulted: at a ~10fps camera, continuous motion lands well
+// inside it (a brisk 500mm/s drag covers ~50mm per sample), and a short
+// step cannot be implausible however fast the clock says it was.
 const SNAP_MM = 150.0;
+// Above SNAP_MM, what separates "a hand carried this" from "nothing
+// carried this". Measured on the real table: lifting a mini and placing
+// it elsewhere produces 170-330mm steps at 128-335mm/s, and the fastest
+// slide caught was 1019mm/s. The same capture caught a 459mm step inside
+// a single 120ms frame -- 3826mm/s, with the marker present in both
+// frames, so no hand put it there; that is a re-acquisition or a misread
+// and it should not be swept across the map. The gap between 1019 and
+// 3826 is wide enough that the threshold is not a fine judgement.
+const MAX_HAND_MM_PER_S = 1500.0;
 // ~62Hz, i.e. display rate, which is the whole point of the number.
 //
 // This was 30ms on the reasoning that "three or four steps across a
@@ -902,8 +909,40 @@ function updateTargets() {
     // operator can actually see, and interpolating from anywhere else
     // would make the token jump before it moves.
     const at = smoothMm[key];
-    const far = at && Math.hypot(pt.x_mm - at.x, pt.y_mm - at.y) > SNAP_MM;
-    if (!at || far) {
+
+    // Time since the reading this one is measured against, on the
+    // tracker's own frame clock. Needed BEFORE the snap decision now,
+    // because that decision is about speed rather than distance.
+    const prevMeas = lastMeasuredAt[key];
+    const gapMs =
+      (typeof pt.measured_at === "number" && typeof prevMeas === "number")
+        ? (pt.measured_at - prevMeas) * 1000
+        : 0;
+
+    // Teleport only what no hand could have produced.
+    //
+    // This used to be a flat distance: any step over SNAP_MM snapped,
+    // on the reasoning that such a step must be a lift-and-place or a
+    // re-acquisition rather than movement. The first half of that is
+    // true and the conclusion drawn from it was wrong. A lift-and-place
+    // IS the commonest thing anyone does with a miniature, and it is
+    // real movement -- measured, those come back as 170-330mm steps at
+    // 128-335mm/s with the marker absent for 1-1.8s while it is in the
+    // air. Snapping them is why a token still appeared to teleport no
+    // matter how smooth the curve was: the curve was never reached.
+    //
+    // A mini that was carried somewhere should glide there. Only a step
+    // nothing physical could have made is a teleport, and those are not
+    // marginal cases -- see MAX_HAND_MM_PER_S. Below SNAP_MM nothing
+    // snaps at all, so ordinary motion never consults the clock.
+    //
+    // gapMs of 0 means the timing is unknown (a first reading, or a
+    // tracker not reporting measured_at), which makes the speed
+    // unknowable; a large step then snaps, as it did before.
+    const dist = at ? Math.hypot(pt.x_mm - at.x, pt.y_mm - at.y) : 0;
+    const speed = gapMs > 0 ? (dist / gapMs) * 1000 : Infinity;
+    const impossible = dist > SNAP_MM && speed > MAX_HAND_MM_PER_S;
+    if (!at || impossible) {
       segment[key] = null;        // snap; pushTick handles the teleport
       lastMeasuredAt[key] = pt.measured_at;
       renderVel[key] = { x: 0, y: 0 };
@@ -917,11 +956,9 @@ function updateTargets() {
       // camera cadence, server load and network jitter, none of which
       // the hand knows about.
       let durMs = (sampleIntervalMs || DEFAULT_SAMPLE_MS) * LEG_HEADROOM;
-      const prevMeas = lastMeasuredAt[key];
-      if (typeof pt.measured_at === "number" && typeof prevMeas === "number") {
-        const realMs = (pt.measured_at - prevMeas) * 1000;
-        if (realMs >= MIN_LEG_MS && realMs <= MAX_LEG_MS) durMs = realMs;
-        else if (realMs > MAX_LEG_MS) durMs = MAX_LEG_MS;
+      if (gapMs > 0) {
+        if (gapMs >= MIN_LEG_MS && gapMs <= MAX_LEG_MS) durMs = gapMs;
+        else if (gapMs > MAX_LEG_MS) durMs = MAX_LEG_MS;
       }
       lastMeasuredAt[key] = pt.measured_at;
 

@@ -13,6 +13,7 @@
 // about a model that had been replaced -- the same trap that caught the
 // flat-deadband block below once already.
 const SNAP_MM = 150;
+const MAX_HAND_MM_PER_S = 1500;
 const TICK_MS = 16;          // PUSH_INTERVAL_MS (~display rate)
 const SAMPLE_MS = 100;       // ~10fps tracker; measured per token at runtime
 const widthMm = 905, heightMm = 510;
@@ -20,10 +21,15 @@ const widthMm = 905, heightMm = 510;
 let fail = 0;
 const check = (n, c) => { console.log(`  ${c ? "ok  " : "FAIL"}  ${n}`); if (!c) fail++; };
 
-// A leg is only laid down when the step is small enough to animate;
-// beyond SNAP_MM the token is teleported instead.
-function newLeg(at, to) {
-  if (!at || Math.hypot(to.x - at.x, to.y - at.y) > SNAP_MM) return null;
+// A leg is laid down unless nothing physical could have made the step.
+// Short steps never snap; longer ones snap only if the implied speed is
+// beyond a hand. gapMs of 0 means the timing is unknown, which makes the
+// speed unknowable, so a long step snaps.
+function newLeg(at, to, gapMs) {
+  if (!at) return null;
+  const dist = Math.hypot(to.x - at.x, to.y - at.y);
+  const speed = gapMs > 0 ? (dist / gapMs) * 1000 : Infinity;
+  if (dist > SNAP_MM && speed > MAX_HAND_MM_PER_S) return null;
   return { fromX: at.x, fromY: at.y, toX: to.x, toY: to.y };
 }
 const mmToScene = (x, y, r) =>
@@ -31,15 +37,43 @@ const mmToScene = (x, y, r) =>
 
 console.log(`  ${TICK_MS}ms tick, ~${SAMPLE_MS}ms sample period`);
 
-// --- a lift-and-place still snaps -------------------------------------
+// --- what snaps and what glides, from real captured steps -------------
+// These five are measured, not invented: a 90s capture off the live
+// tracker while minis were moved by hand. The flat-distance rule that
+// used to live here snapped FOUR of the five -- including three plain
+// lift-and-place moves -- which is why a token still looked like it
+// teleported however smooth the curve was. Only the last is physically
+// impossible, and only it should snap.
 {
-  const near = { x: 100, y: 100 }, across = { x: 700, y: 400 };
-  check("a step beyond SNAP_MM snaps instead of sliding across the map",
-        newLeg(near, across, 0) === null);
+  const step = (mm, gapMs) => newLeg({ x: 0, y: 0 }, { x: mm, y: 0 }, gapMs);
+  const cases = [
+    // mm,    gapMs,  what it was,                       should glide
+    [241.8, 1800.5, "lift-and-place, 134mm/s",            true],
+    [333.7,  996.5, "lift-and-place, 335mm/s",            true],
+    [170.3, 1326.9, "lift-and-place, 128mm/s",            true],
+    [200.9,  197.2, "fast slide, 1019mm/s",               true],
+    [458.8,  119.9, "3826mm/s -- no hand did this",       false],
+  ];
+  for (const [mm, gapMs, what, shouldGlide] of cases) {
+    const got = step(mm, gapMs) !== null;
+    console.log(`  ${mm.toFixed(0)}mm over ${gapMs.toFixed(0)}ms `
+              + `(${(mm / gapMs * 1000).toFixed(0)}mm/s): `
+              + `${got ? "glides" : "snaps"} -- ${what}`);
+    check(`${what} ${shouldGlide ? "glides" : "snaps"}`, got === shouldGlide);
+  }
+
+  // Short steps must not consult the clock at all: a few mm inside one
+  // frame can imply a high speed without being a teleport.
+  check("a small step never snaps, however fast the clock says it was",
+        step(5, 1) !== null);
+  // And with no timing available, a long step is still refused.
+  check("a long step with unknown timing snaps",
+        step(400, 0) === null);
+
   const perPoll = 500 * (SAMPLE_MS / 1000);
   console.log(`  a 500mm/s drag advances ${perPoll.toFixed(0)}mm per sample `
             + `vs SNAP_MM ${SNAP_MM}`);
-  check("a brisk continuous drag stays under the snap threshold",
+  check("a brisk continuous drag stays under the distance gate entirely",
         perPoll < SNAP_MM);
 }
 
@@ -59,8 +93,10 @@ console.log(`  ${TICK_MS}ms tick, ~${SAMPLE_MS}ms sample period`);
         Math.abs((sB.x - sA.x) - (rectB.x - rectA.x)) < 1e-9 &&
         Math.abs((sB.y - sA.y) - (rectB.y - rectA.y)) < 1e-9);
   // The millimetres did not change, so no new leg is laid down at all.
+  // Zero displacement, so it cannot trip the distance gate whatever the
+  // timing is, and the leg is laid down from and to the same place.
   check("a re-anchor lays down no new leg (the mm did not change)",
-        newLeg(settled, settled, 0).fromX === settled.x);
+        newLeg(settled, settled, SAMPLE_MS).fromX === settled.x);
 }
 
 // --- deadband, measured against the last ACCEPTED reading -------------
