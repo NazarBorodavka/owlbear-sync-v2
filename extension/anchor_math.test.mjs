@@ -212,136 +212,58 @@ for (const [name, inv] of [
   }
 }
 
-// --- whose window the projector rect comes from -----------------------
-// Sync view copies position and zoom between clients but NOT window
-// size, and the SDK exposes no way to read another client's viewport --
-// Player carries no size at all. So a host deriving the projector's
-// rect from its OWN viewport is right only while the two windows happen
-// to be the same pixel size, and wrong in a very specific way when they
-// are not: the two views share a centre, so the error is zero down the
-// middle and grows symmetrically towards both edges of the axis that
-// differs, leaving the other axis perfect.
+// --- correcting for a differently shaped cast screen -------------------
+// Casting adds the projector as its own client. Sync view copies
+// position and zoom but NOT window size, and nothing in the SDK lets
+// one client read another's window -- Player carries no size at all. So
+// the panel assumes the cast screen is shaped like this one, and when
+// it is not, both views still share a CENTRE and differ only in reach:
+// the error is zero down the middle and grows towards the edges of
+// whichever axis differs, leaving the other exact.
 {
-  const scale = 0.5;                  // scene units per px, shared by sync
-  const cx = 4000, cy = 1500;         // shared centre
-  const hostWin = { w: 1920, h: 1123 };
-  const projWin = { w: 1920, h: 1080 };   // same width, 4% shorter
-  const rectOf = (v) => ({ x: cx - (v.w / scale) / 2, y: cy - (v.h / scale) / 2,
-                           w: v.w / scale, h: v.h / scale });
-  const hostRect = rectOf(hostWin), projRect = rectOf(projWin);
-  const yScene = (r, yMm) => r.y + (yMm / heightMm) * r.h;
-  const xScene = (r, xMm) => r.x + (xMm / widthMm) * r.w;
-  const mmOff = (a, b) => (a - b) / projRect.h * heightMm;
-
-  // The axis whose window size matches is unaffected.
-  const dxMid = xScene(hostRect, widthMm / 2) - xScene(projRect, widthMm / 2);
-  const dxEnd = xScene(hostRect, widthMm) - xScene(projRect, widthMm);
-  check("the axis where the windows agree is exact everywhere",
-        Math.abs(dxMid) < 1e-9 && Math.abs(dxEnd) < 1e-9);
-
-  // The axis that differs: zero at the centre, symmetric outward.
-  const mid = mmOff(yScene(hostRect, heightMm / 2), yScene(projRect, heightMm / 2));
-  const top = mmOff(yScene(hostRect, 0), yScene(projRect, 0));
-  const bot = mmOff(yScene(hostRect, heightMm), yScene(projRect, heightMm));
-  console.log(`  4% shorter projector window: top ${top.toFixed(1)}mm, `
-            + `centre ${mid.toFixed(1)}mm, bottom ${bot.toFixed(1)}mm`);
-  check("a host-derived rect is exact at the centre of the differing axis",
-        Math.abs(mid) < 1e-9);
-  check("and wrong at both ends, by equal and opposite amounts",
-        Math.abs(top + bot) < 1e-9 && Math.abs(top) > 5);
-
-  // Using the projector's OWN reported rect removes it entirely.
-  let worst = 0;
-  for (let i = 0; i <= 10; i++) {
-    const yMm = (i / 10) * heightMm;
-    worst = Math.max(worst, Math.abs(mmOff(yScene(projRect, yMm),
-                                           yScene(projRect, yMm))));
-  }
-  console.log(`  using the projector's own reported rect: worst ${worst}mm`);
-  check("the projector's own rect is exact at every position", worst === 0);
-}
-
-// --- deriving the projector's rect from a REMEMBERED window size ------
-// The window size is durable -- it changes only when somebody resizes
-// the window, while the rect changes on every pan -- so the projector's
-// panel only has to be open long enough to report it once. After that
-// the host rebuilds the rect from that size and the view the two share.
-{
-  const scale = 0.5;
-  const projWin = { w: 1920, h: 1080 };
-  const hostWin = { w: 1920, h: 1123 };
-  const centredOn = (cx, cy, win) => ({
-    x: cx - (win.w / scale) / 2, y: cy - (win.h / scale) / 2,
-    w: win.w / scale, h: win.h / scale,
-  });
-  // What the host can see, and what it must reconstruct.
-  const derive = (mine, px) => {
-    const w = px.w / scale, h = px.h / scale;
-    return { x: mine.x + mine.w / 2 - w / 2,
-             y: mine.y + mine.h / 2 - h / 2, w, h };
+  const fit = (rect, aspect) => {
+    if (!rect || !(aspect > 0)) return rect;
+    const have = rect.w / rect.h;
+    if (Math.abs(have - aspect) < 1e-9) return rect;
+    const w = aspect > have ? rect.w : rect.h * aspect;
+    const h = aspect > have ? rect.w / aspect : rect.h;
+    return { x: rect.x + (rect.w - w) / 2, y: rect.y + (rect.h - h) / 2, w, h };
   };
+  const A169 = 16 / 9, A1610 = 16 / 10;
+  // This window: 16:10, as the laptop is.
+  const own = { x: 1000, y: 500, w: 1920, h: 1200 };
+  const cast = fit(own, A169);
 
-  // Across several pans: the reconstruction must equal the projector's
-  // real rect every time, not just at one position.
-  let worst = 0;
-  for (const [cx, cy] of [[0, 0], [4000, 1500], [-2500, 900], [12345, -678]]) {
-    const mine = centredOn(cx, cy, hostWin);
-    const truth = centredOn(cx, cy, projWin);
-    const got = derive(mine, projWin);
-    worst = Math.max(worst, Math.abs(got.x - truth.x), Math.abs(got.y - truth.y),
-                            Math.abs(got.w - truth.w), Math.abs(got.h - truth.h));
-  }
-  console.log(`  rebuilt from a remembered ${projWin.w}x${projWin.h}px window, `
-            + `over 4 pans: worst error ${worst}`);
-  check("a remembered window size rebuilds the projector's rect exactly",
-        worst < 1e-9);
+  console.log(`  16:10 window ${own.w}x${own.h} -> 16:9 cast `
+            + `${cast.w}x${cast.h}`);
+  check("a wider cast screen loses HEIGHT, not width",
+        cast.w === own.w && cast.h < own.h);
+  check("and it is exactly the 16:9 of that width",
+        Math.abs(cast.h - own.w / A169) < 1e-9);
+  check("the centre is preserved, which is why the middle was always right",
+        Math.abs((cast.y + cast.h / 2) - (own.y + own.h / 2)) < 1e-9
+     && Math.abs((cast.x + cast.w / 2) - (own.x + own.w / 2)) < 1e-9);
 
-  // And it is the SIZE that is durable: the same stored size still
-  // reconstructs correctly after the view has been zoomed, because the
-  // scale is read live rather than baked in.
-  const zoomed = 0.8;
-  const mine2 = { x: -1000, y: -500, w: hostWin.w / zoomed, h: hostWin.h / zoomed };
-  const truth2 = { x: mine2.x + mine2.w / 2 - (projWin.w / zoomed) / 2,
-                   y: mine2.y + mine2.h / 2 - (projWin.h / zoomed) / 2,
-                   w: projWin.w / zoomed, h: projWin.h / zoomed };
-  const got2 = (() => { const w = projWin.w / zoomed, h = projWin.h / zoomed;
-    return { x: mine2.x + mine2.w / 2 - w / 2,
-             y: mine2.y + mine2.h / 2 - h / 2, w, h }; })();
-  check("the remembered size survives a zoom change",
-        Math.abs(got2.x - truth2.x) < 1e-9 && Math.abs(got2.h - truth2.h) < 1e-9);
+  // The uncorrected error, in mm of a 510mm play area.
+  const heightMm = 510;
+  const yOf = (r, yMm) => r.y + (yMm / heightMm) * r.h;
+  const mmOff = (yMm) => (yOf(own, yMm) - yOf(cast, yMm)) / cast.h * heightMm;
+  console.log(`  uncorrected error: centre ${mmOff(255).toFixed(1)}mm, `
+            + `edges ${mmOff(0).toFixed(1)} / +${mmOff(510).toFixed(1)}mm`);
+  check("uncorrected, it is zero at the centre", Math.abs(mmOff(255)) < 1e-9);
+  check("and equal and opposite at the two edges",
+        Math.abs(mmOff(0) + mmOff(510)) < 1e-9 && Math.abs(mmOff(510)) > 20);
 
-  // Unknown size falls back to this window, which is the old behaviour:
-  // right only when the two windows match.
-  const mine3 = centredOn(0, 0, hostWin);
-  check("with no remembered size the fallback is this window",
-        mine3.h === hostWin.h / scale);
-}
+  // The other direction must work too: a NARROWER cast loses width.
+  const tall = fit({ x: 0, y: 0, w: 1920, h: 1080 }, A1610);
+  check("a narrower cast screen loses WIDTH, not height",
+        tall.h === 1080 && Math.abs(tall.w - 1080 * A1610) < 1e-9);
 
-// --- which rect wins --------------------------------------------------
-// A client's OWN advertisement must never be mistaken for a projector
-// report: reading your own viewport back under a different key is
-// exactly the behaviour this replaced.
-{
-  const ME = "me";
-  const pick = (players) => {
-    for (const pl of players) {
-      if (!pl || pl.id === ME) continue;
-      const r = pl.meta && pl.meta.rect;
-      if (r && r.w > 0 && r.h > 0) return r;
-    }
-    return null;
-  };
-  const good = { x: 1, y: 2, w: 100, h: 50 };
-  check("another client's report is used",
-        pick([{ id: "proj", meta: { rect: good } }]) === good);
-  check("this client's own report is ignored",
-        pick([{ id: ME, meta: { rect: good } }]) === null);
-  check("a report with no usable rect is ignored",
-        pick([{ id: "proj", meta: {} }]) === null);
-  check("a degenerate rect is ignored",
-        pick([{ id: "proj", meta: { rect: { x: 0, y: 0, w: 0, h: 0 } } }]) === null);
-  check("with no projector client at all, nothing is reported",
-        pick([{ id: ME, meta: {} }, { id: "other", meta: {} }]) === null);
+  // Off, or already the right shape, must change nothing at all.
+  const same = fit(own, A1610);
+  check("a window already that shape is left alone",
+        same.w === own.w && same.h === own.h && same.x === own.x);
+  check("aspect 0 means no correction", fit(own, 0) === own);
 }
 
 console.log(fail ? `\n  ${fail} FAILED` : "\n  all anchor-math checks passed");

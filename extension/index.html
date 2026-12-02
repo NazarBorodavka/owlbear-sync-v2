@@ -121,13 +121,17 @@
 
   <section class="panel">
     <h3>Projector View</h3>
-    <label class="radio-row">
-      <input type="checkbox" id="projectorClient" />
-      <b>This screen IS the projector</b>
-    </label>
+    <label>Cast screen shape</label>
+    <select id="castAspect">
+      <option value="0">Same as this window</option>
+      <option value="1.77777778">16:9 &mdash; most projectors and TVs</option>
+      <option value="1.6">16:10</option>
+      <option value="1.33333333">4:3</option>
+      <option value="2.33333333">21:9</option>
+    </select>
+    <p id="castAspectStatus" class="hint"></p>
     <button id="syncProjectorBtn">Sync projector to this view</button>
     <button id="alignToProjectorBtn">Take this view back to the projector</button>
-    <button id="forgetProjectorPxBtn" class="ghost">Forget projector size (re-measure)</button>
     <p id="projectorStatus" class="hint"></p>
     <details class="what">
       <summary>What this is</summary>
@@ -160,36 +164,21 @@
       the old view, and tokens land in the wrong place. Use the button
       above instead; it does the same thing and keeps the two in
       step.</p>
-      <p><b>This screen IS the projector</b> &mdash; tick it on the
-      machine driving the projector, and leave it off everywhere else.
-      That client then reports both the rectangle it is showing and its
-      own window size, and stops moving tokens so it cannot fight the
-      client that does.</p>
-      <p><b>You only need to do that once.</b> The window size is
-      remembered for the room the first time it is reported, and the
-      window only changes size if somebody resizes it &mdash; whereas the
-      rectangle changes on every pan. So open the panel on the projector,
-      tick the box, let this panel show the size, and close it again.
-      After that the moving client works out the projector's view from
-      the remembered size and the view the two of them share.</p>
-      <p>While that panel does happen to be open, its live report is
-      used in preference, because a rectangle straight from the projector
-      needs no working-out at all.</p>
-      <p><b>Forget projector size</b> &mdash; drops the remembered value,
-      for when the projector window has been resized and the stored one
-      is stale. Nothing can detect that automatically: with its panel
-      closed, the projector is indistinguishable from any other
-      client.</p>
-      <p class="caution">Without it, sync view copies position and zoom
-      between clients but <i>not window size</i>, and nothing in Owlbear
-      lets one client read another's window. So a panel on a different
-      machine assumes the projector's window matches its own. If it does
-      not, tokens land wrong along whichever axis differs &mdash;
-      perfectly aligned down the middle and drifting further out towards
-      both edges, since the two views share a centre and differ only in
-      how far they reach from it. Measured here: a 4% difference in
-      height put tokens up to a centimetre out vertically while
-      horizontal stayed perfect.</p>
+      <p><b>Cast screen shape</b> &mdash; the shape of the screen you are
+      casting to. Set it and token placement is corrected for it; leave
+      it on <b>Same as this window</b> if you are not casting, or if both
+      screens are the same shape.</p>
+      <p class="caution">This matters because casting adds the projector
+      as its own client, and sync view copies position and zoom between
+      clients but <i>not window size</i>. Nothing in Owlbear lets one
+      client read another's window, so without this the panel assumes
+      the cast screen is shaped like this one. When it is not, tokens are
+      perfectly placed down the middle of the screen and drift further
+      out towards the edges of whichever axis differs, while the other
+      axis stays exact &mdash; because both views share a centre and
+      differ only in how far they reach from it. A 16:10 laptop casting
+      to 16:9 is 11% too much height, which is nothing at the centre and
+      nearly 3cm at the top and bottom of a 510mm play area.</p>
     </details>
   </section>
 
