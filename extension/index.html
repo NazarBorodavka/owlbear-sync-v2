@@ -168,6 +168,9 @@
     <label>Hold still within (mm)</label>
     <input id="deadbandMm" type="range" min="0" max="10" step="0.5" />
     <p id="deadbandStatus" class="hint"></p>
+    <label>Jump instead of gliding above (mm/s)</label>
+    <input id="snapSpeed" type="range" min="0" max="4000" step="250" />
+    <p id="snapStatus" class="hint"></p>
     <details class="what">
       <summary>What this does</summary>
       <p>How far a token must move before the map is updated. The camera
@@ -181,6 +184,25 @@
       <p><b>2mm</b> is a good default: above the usual noise, and a
       twentieth of a token base. Set it to 0 to use every reading.
       Remembered in this browser.</p>
+      <p><b>Jump instead of gliding</b> &mdash; how fast a move has to be
+      before the token is treated as relocated rather than moved, and
+      placed in one step with no animation. At <b>0</b> (the default)
+      nothing is ever treated that way and every move is animated.</p>
+      <p>Leave it at 0 unless you have a reason. Picking a mini up and
+      putting it down elsewhere is ordinary movement and looks right
+      gliding; the camera simply loses sight of the marker for the second
+      or so it is in the air, so the whole carry arrives as one big step.
+      Measured, a hand carrying a mini runs 130&ndash;350mm/s and a quick
+      slide about 1000mm/s. Only a reading no hand could have produced
+      &mdash; a misread, or the tracker confusing two markers &mdash;
+      goes faster, around 4000mm/s, so a setting near there jumps those
+      and nothing else.</p>
+      <p class="caution">This has nothing to do with tokens jumping when
+      you move the <b>map</b>. That is separate and automatic: positions
+      are interpolated in millimetres on the table, so re-syncing the
+      projector view changes where every token belongs on the map without
+      changing its millimetres, and they all move in one step. It needs
+      no setting and this slider does not affect it.</p>
     </details>
   </section>
 

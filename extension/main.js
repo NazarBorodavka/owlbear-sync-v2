@@ -97,15 +97,6 @@ const STILL_SAMPLES_TO_REST = 3;
 // inside it (a brisk 500mm/s drag covers ~50mm per sample), and a short
 // step cannot be implausible however fast the clock says it was.
 const SNAP_MM = 150.0;
-// Above SNAP_MM, what separates "a hand carried this" from "nothing
-// carried this". Measured on the real table: lifting a mini and placing
-// it elsewhere produces 170-330mm steps at 128-335mm/s, and the fastest
-// slide caught was 1019mm/s. The same capture caught a 459mm step inside
-// a single 120ms frame -- 3826mm/s, with the marker present in both
-// frames, so no hand put it there; that is a re-acquisition or a misread
-// and it should not be swept across the map. The gap between 1019 and
-// 3826 is wide enough that the threshold is not a fine judgement.
-const MAX_HAND_MM_PER_S = 1500.0;
 // ~62Hz, i.e. display rate, which is the whole point of the number.
 //
 // This was 30ms on the reasoning that "three or four steps across a
@@ -171,6 +162,23 @@ let travelling = false;
 // token base.
 let deadbandMm = parseFloat(localStorage.getItem("deadbandMm"));
 if (!isFinite(deadbandMm) || deadbandMm < 0) deadbandMm = 2.0;
+// Above what implied speed a big step stops being a move and becomes a
+// teleport. 0 means never: always interpolate, whatever the camera says.
+//
+// 0 is the default because that is what the table actually wants. A
+// miniature gets picked up and put down somewhere else constantly, and
+// that is real movement that should glide -- the old fixed 150mm rule
+// treated every one of those as a relocation and jumped the token,
+// which is the entire reason motion looked broken for so long.
+//
+// This is NOT what makes tokens jump when the MAP moves; that is a
+// separate mechanism and it needs no setting. Interpolation runs in
+// millimetres, so re-anchoring the projector view changes the
+// mm->scene mapping for every token at once with their millimetres
+// unchanged -- no leg is laid down and they all move in one step. See
+// mmToScene and the re-anchor block in smoothing.test.mjs.
+let snapSpeedMmPerS = parseFloat(localStorage.getItem("snapSpeedMmPerS"));
+if (!isFinite(snapSpeedMmPerS) || snapSpeedMmPerS < 0) snapSpeedMmPerS = 0;
 // The scene-space rectangle the projector is throwing onto the play area:
 // {x, y, w, h} in SCENE units. Scene units, not screen pixels, on purpose
 // -- Owlbear's "sync view" copies POSITION AND SCALE between clients, not
@@ -931,17 +939,21 @@ function updateTargets() {
     // air. Snapping them is why a token still appeared to teleport no
     // matter how smooth the curve was: the curve was never reached.
     //
-    // A mini that was carried somewhere should glide there. Only a step
-    // nothing physical could have made is a teleport, and those are not
-    // marginal cases -- see MAX_HAND_MM_PER_S. Below SNAP_MM nothing
-    // snaps at all, so ordinary motion never consults the clock.
+    // A mini that was carried somewhere should glide there, so this is
+    // OFF by default (snapSpeedMmPerS 0) and an operator who wants the
+    // old behaviour back sets a speed. The cases are not marginal if
+    // they do: measured, carrying a mini runs 128-335mm/s and the
+    // fastest slide caught was 1019mm/s, while the one artifact in the
+    // capture was 3826mm/s. Below SNAP_MM nothing snaps at any setting,
+    // so ordinary motion never consults the clock.
     //
     // gapMs of 0 means the timing is unknown (a first reading, or a
     // tracker not reporting measured_at), which makes the speed
     // unknowable; a large step then snaps, as it did before.
     const dist = at ? Math.hypot(pt.x_mm - at.x, pt.y_mm - at.y) : 0;
     const speed = gapMs > 0 ? (dist / gapMs) * 1000 : Infinity;
-    const impossible = dist > SNAP_MM && speed > MAX_HAND_MM_PER_S;
+    const impossible = snapSpeedMmPerS > 0
+      && dist > SNAP_MM && speed > snapSpeedMmPerS;
     if (!at || impossible) {
       segment[key] = null;        // snap; pushTick handles the teleport
       lastMeasuredAt[key] = pt.measured_at;
@@ -1711,6 +1723,17 @@ function wireUi() {
     });
   }
 
+  const snapEl = document.getElementById("snapSpeed");
+  if (snapEl) {
+    snapEl.value = String(snapSpeedMmPerS);
+    snapEl.addEventListener("input", () => {
+      snapSpeedMmPerS = parseFloat(snapEl.value);
+      localStorage.setItem("snapSpeedMmPerS", String(snapSpeedMmPerS));
+      describeSnap();
+    });
+  }
+  describeSnap();
+
   const dbEl = document.getElementById("deadbandMm");
   if (dbEl) {
     dbEl.value = String(deadbandMm);
@@ -1768,6 +1791,23 @@ function motionLabel() {
   return `, ${Math.round(pushRateHz)}Hz motion`
     + (steps ? ` (${steps.toFixed(1)} steps/sample)` : "")
     + (pushWriteMs >= 1 ? `, ${Math.round(pushWriteMs)}ms write` : "");
+}
+
+function describeSnap() {
+  const el = document.getElementById("snapStatus");
+  if (!el) return;
+  if (!(snapSpeedMmPerS > 0)) {
+    el.textContent = "Always glide -- every move is animated, including "
+      + "picking a mini up and putting it down somewhere else.";
+    return;
+  }
+  // Expressed as something a hand can be compared against, since mm/s
+  // on its own means nothing at the table.
+  const acrossMs = (905 / snapSpeedMmPerS) * 1000;
+  el.textContent = `Jump instead of gliding above ${snapSpeedMmPerS}mm/s `
+    + `-- the speed of crossing the play area in `
+    + `${(acrossMs / 1000).toFixed(1)}s. Moves slower than that still `
+    + `glide. (A hand carrying a mini measures 130-350mm/s.)`;
 }
 
 function describeDeadband() {
