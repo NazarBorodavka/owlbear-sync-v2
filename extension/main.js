@@ -142,6 +142,21 @@ const PUSH_INTERVAL_MS = 16;
 // tick; the rect only has to keep up with a hand dragging the map.
 const RECT_REFRESH_MS = 50;
 const MIN_MOVE_SCENE_UNITS = 0.5;
+// Owlbear expires an interaction after 30s, and when it does it stops
+// sending network traffic while STILL applying updates locally -- so the
+// failure mode is silent and one-sided: this screen keeps moving
+// perfectly while the projector quietly freezes. Nothing reports it. So
+// each interaction is retired well before the cliff and replaced, rather
+// than trusted to last.
+const INTERACTION_REARM_MS = 20000;
+// Ticks of no movement before an interaction is committed and closed.
+// Not zero: a token pausing mid-drag should not drop the interaction and
+// pay to re-open it a moment later. At ~62Hz this is about a third of a
+// second of genuine stillness.
+const INTERACTION_IDLE_TICKS = 20;
+// After a failed startItemInteraction, how long before trying again.
+// Without it a broken SDK call would be retried every single tick.
+const INTERACTION_RETRY_MS = 500;
 
 let trackerUrl = localStorage.getItem("trackerUrl") || "";
 let trackerAuth = localStorage.getItem("trackerAuth") || "";   // "user:pass", base64'd on use
@@ -541,6 +556,7 @@ function startPolling() {
 }
 
 function stopPolling() {
+  closeAllInteractions();
   // Invalidates every in-flight loop; the next one to come back from its
   // await sees a changed generation and returns.
   streamGen++;
@@ -916,6 +932,11 @@ function updateTargets() {
     delete lastMeasuredAt[key];
     delete renderVel[key];
     delete lastRenderAt[key];
+    // A marker genuinely off the table must not keep an interaction open
+    // against a token nothing is driving.
+    closeInteraction(key, sentScene[key]).catch(() => {});
+    delete sentScene[key];
+    delete idleTicks[key];
   }
 
   for (const pt of latestPhysicalTokens) {
@@ -1048,6 +1069,96 @@ function updateTargets() {
 let _rectRefreshInFlight = false;
 let _lastRectRefreshAt = 0;
 
+// Live interactions, keyed by marker.
+//
+// OBR.interaction is Owlbear's own channel for continuous movement:
+// "high frequency updates are applied in real-time locally but sampled
+// at a lower frequency to be sent over the network to other players. On
+// the receiving end low frequency snapshots are buffered and
+// interpolated to ensure smooth playback." That last part is the reason
+// to use it -- the PROJECTOR is a receiving client, so Owlbear does the
+// smoothing there instead of it depending on how often we can get a
+// scene write through. Dispatching is also a fire-and-forget patch
+// rather than updateItems' awaited round trip.
+//
+// It is only used for motion. A jump still goes through
+// scene.items.updateItems, because an interaction is a transient local
+// override: the scene itself is not changed until something commits it,
+// and a teleport wants to be a real, persisted, single-step move.
+//
+// `position` is on Owlbear's documented list of values an interaction
+// may change. Note the docs also say the fast path "works by skipping
+// the processing of any hierarchy data", so attachments are not
+// guaranteed to follow a token mid-interaction; they catch up when the
+// interaction is committed. That is why idle commits are not deferred
+// indefinitely.
+const interactions = {};        // key -> { update, stop, startedAt, itemId }
+const interactionPending = {};  // key -> true while startItemInteraction is in flight
+const interactionFailedAt = {}; // key -> when the last attempt failed
+const sentScene = {};           // key -> last scene position pushed, by either path
+const idleTicks = {};           // key -> consecutive ticks with no movement
+
+function openInteraction(key, item, now) {
+  if (interactions[key] || interactionPending[key]) return;
+  const failed = interactionFailedAt[key];
+  if (failed !== undefined && (now - failed) < INTERACTION_RETRY_MS) return;
+  interactionPending[key] = true;
+  OBR.interaction.startItemInteraction(item)
+    .then(([update, stop]) => {
+      // The mapping may have changed while this was in flight, in which
+      // case the interaction is for an item we no longer drive.
+      if (mapping[key] !== item.id) { stop(); return; }
+      interactions[key] = {
+        update, stop, startedAt: performance.now(), itemId: item.id,
+      };
+      delete interactionFailedAt[key];
+    })
+    .catch(() => { interactionFailedAt[key] = performance.now(); })
+    .finally(() => { delete interactionPending[key]; });
+}
+
+// Commit where the token actually is, THEN release it.
+//
+// Order matters. An interaction only overrides the position locally, so
+// stopping first would snap the token back to whatever the scene still
+// says until the write lands a few milliseconds later -- a visible
+// twitch at the end of every move. Writing first means the scene
+// already agrees before the override is dropped, so releasing it
+// changes nothing on screen.
+async function closeInteraction(key, commitAt) {
+  const live = interactions[key];
+  if (!live) return;
+  delete interactions[key];
+  delete idleTicks[key];
+  // Hold the same guard openInteraction respects, for as long as the
+  // commit takes. Without it the re-arm path -- which runs every 20s on
+  // any token being moved -- would clear interactions[key] here and let
+  // the very next tick open a REPLACEMENT while this one is still
+  // awaiting its commit and has not been stopped yet. Two live
+  // interactions on one item, with no defined answer as to which
+  // override wins, and a twitch when the loser is released.
+  interactionPending[key] = true;
+  try {
+    if (commitAt) {
+      await OBR.scene.items.updateItems([live.itemId], (items) => {
+        for (const item of items) item.position = commitAt;
+      });
+      sentScene[key] = commitAt;
+    }
+  } catch (e) {
+    // Nothing useful to do; the stop below still has to happen or the
+    // token stays stuck under a dead override.
+  }
+  try { live.stop(); } catch (e) { /* already gone */ }
+  delete interactionPending[key];
+}
+
+function closeAllInteractions() {
+  for (const key of Object.keys(interactions)) {
+    closeInteraction(key, sentScene[key]).catch(() => {});
+  }
+}
+
 // Animation-loop health, measured rather than assumed.
 //
 // Every property the easing relies on is stated in terms of the tick
@@ -1164,10 +1275,21 @@ async function pushTick() {
     smoothMm[key] = cur;
 
     const scenePoint = await mmToScene(cur.x, cur.y, anchorCtx);
-    const dist = Math.hypot(
-      targetItem.position.x - scenePoint.x,
-      targetItem.position.y - scenePoint.y
-    );
+    // What "has it moved" is measured against.
+    //
+    // Normally the item in the scene, which is authoritative and
+    // self-correcting: if a write is ever lost, the next tick still sees
+    // the old position and tries again.
+    //
+    // That breaks down only while an interaction is open, because then
+    // the scene deliberately still holds the pre-interaction position --
+    // so every tick would measure a large distance, no token would ever
+    // look idle, and the interaction would never commit. For that case
+    // only, compare against the last position we dispatched.
+    const ref = interactions[key]
+      ? (sentScene[key] || targetItem.position)
+      : targetItem.position;
+    const dist = Math.hypot(ref.x - scenePoint.x, ref.y - scenePoint.y);
     // POSITION ONLY. This must never write item.name.
     //
     // It used to copy the tracker's name onto the token, from back when
@@ -1188,9 +1310,71 @@ async function pushTick() {
     // Below the threshold the interpolation has effectively arrived, so
     // this also stops the ticking once everything is at rest -- no
     // endless sub-pixel writes to a scene nobody is moving.
-    if (dist > MIN_MOVE_SCENE_UNITS) {
-      updates.push({ id: itemId, position: scenePoint });
+    const moving = dist > MIN_MOVE_SCENE_UNITS;
+    const live = interactions[key];
+
+    // An interaction belongs to one item. If the pairing moved to a
+    // different token, the old one has to be released before the new one
+    // can be driven.
+    if (live && live.itemId !== itemId) {
+      closeInteraction(key, sentScene[key]).catch(() => {});
+      continue;
     }
+
+    if (!seg) {
+      // A jump. Deliberately NOT through the interaction: this wants to
+      // be a real single-step move that persists, and an interaction is
+      // a transient local override. Release any interaction first so it
+      // cannot keep overriding the position we are about to write.
+      if (live) {
+        closeInteraction(key, null).catch(() => {});
+        continue;                     // write it on the next tick
+      }
+      if (moving) {
+        updates.push({ id: itemId, position: scenePoint });
+        sentScene[key] = scenePoint;
+      }
+      continue;
+    }
+
+    // Animated motion. Drive it through the interaction.
+    if (!moving) {
+      // Still. Hold the interaction briefly in case this is a pause
+      // mid-drag, then commit and release it.
+      idleTicks[key] = (idleTicks[key] || 0) + 1;
+      if (live && idleTicks[key] >= INTERACTION_IDLE_TICKS) {
+        closeInteraction(key, sentScene[key] || scenePoint).catch(() => {});
+      }
+      continue;
+    }
+    idleTicks[key] = 0;
+
+    if (live) {
+      // Retire it before Owlbear's 30s expiry would silently stop
+      // sending to the projector. Committing here also lets any
+      // attachments catch up, since the interaction fast path skips
+      // hierarchy processing.
+      if ((now - live.startedAt) >= INTERACTION_REARM_MS) {
+        closeInteraction(key, scenePoint).catch(() => {});
+        continue;                     // a fresh one opens next tick
+      }
+      try {
+        live.update((draft) => { draft.position = scenePoint; });
+        sentScene[key] = scenePoint;
+      } catch (e) {
+        // The interaction died under us; drop it and let the next tick
+        // fall back to a scene write while a new one opens.
+        delete interactions[key];
+      }
+      continue;
+    }
+
+    // No interaction yet. Open one, and keep the token moving through
+    // the scene API in the meantime so the first moments of a move are
+    // not dropped while that round trip completes.
+    openInteraction(key, targetItem, now);
+    updates.push({ id: itemId, position: scenePoint });
+    sentScene[key] = scenePoint;
   }
 
   if (updates.length === 0) return;
@@ -1794,6 +1978,10 @@ function wireUi() {
   if (travelBtn) {
     travelBtn.addEventListener("click", () => {
       travelling = !travelling;
+      // Pausing means "stop writing positions". An interaction left open
+      // would go on overriding them locally, so the tokens would not
+      // actually be released until it expired.
+      if (travelling) closeAllInteractions();
       describeTravel();
     });
   }
@@ -1820,8 +2008,15 @@ function motionLabel() {
   if (!(pushRateHz >= 1)) return "";
   const steps = sampleIntervalMs
     ? (sampleIntervalMs / 1000) * pushRateHz : 0;
+  // Which path the motion is going out by. Worth showing because the two
+  // behave differently at the far end -- an interaction is interpolated
+  // by the receiving client, a scene write is not -- so "is it actually
+  // using interactions" is the first thing to ask if the projector looks
+  // worse than this screen.
+  const live = Object.keys(interactions).length;
   return `, ${Math.round(pushRateHz)}Hz motion`
     + (steps ? ` (${steps.toFixed(1)} steps/sample)` : "")
+    + (live ? `, ${live} interactive` : "")
     + (pushWriteMs >= 1 ? `, ${Math.round(pushWriteMs)}ms write` : "");
 }
 
