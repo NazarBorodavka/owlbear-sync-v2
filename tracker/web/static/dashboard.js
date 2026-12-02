@@ -57,6 +57,9 @@ const preview = document.getElementById("preview");
 // defined in RAW camera pixels, so clicking them on an already-rectified
 // image would be defining the crop in terms of itself.
 let previewView = "rect";
+// Which view the current corner clicks belong to. Their pixel
+// coordinates mean nothing without it.
+let cornersView = null;
 let previewOverlay = true;
 function feedUrl() {
   return `/video_feed?view=${previewView}&overlay=${previewOverlay ? 1 : 0}`
@@ -151,16 +154,25 @@ document.getElementById("forgetCameraBtn").addEventListener("click", async () =>
 })();
 
 overlay.addEventListener("click", (e) => {
+  // Only the full camera view carries play-area corners. The hint said
+  // so and nothing enforced it, so corners could be clicked on the
+  // RECTIFIED image -- coordinates in an image that is itself the output
+  // of the calibration being defined. The result is a valid-looking
+  // calibration of the wrong quadrilateral, and the only symptom is that
+  // the rectified view comes out skewed.
+  if (previewView !== "raw") return;
   const rect = overlay.getBoundingClientRect();
   const x = e.clientX - rect.left;
   const y = e.clientY - rect.top;
   if (corners.length >= 4) corners = [];
   corners.push({ x, y });
+  cornersView = previewView;
   drawCorners();
 });
 
 document.getElementById("resetCornersBtn").addEventListener("click", () => {
   corners = [];
+  cornersView = null;
   drawCorners();
 });
 
@@ -199,7 +211,15 @@ function drawCorners() {
 let previewSrc = {};   // view -> [native_w, native_h]
 
 function cornersToNative() {
-  const src = previewSrc[previewView];
+  // The view the corners were CLICKED in, not whichever one happens to
+  // be showing when Calibrate is pressed. Those are different the moment
+  // anyone clicks four corners on the full camera view and then switches
+  // to the rectified view to look at the result before committing --
+  // which is the obvious thing to do. The clicks were then scaled by the
+  // rectified view's source size (3168x1785) instead of the camera's
+  // (3840x2160) and sent as camera pixels: silently, with no error, and
+  // producing a play area that is simply the wrong quadrilateral.
+  const src = previewSrc[cornersView || previewView];
   if (!src) {
     // No reported source size yet: fall back to the old assumption
     // rather than silently sending preview-space numbers.
@@ -252,6 +272,10 @@ const flip180Toggle = document.getElementById("flip180Toggle");
 
 document.getElementById("calibratePlayareaBtn").addEventListener("click", async () => {
   if (corners.length !== 4) return alert("Click all 4 corners first");
+  if (cornersView !== "raw") {
+    return alert("Click the 4 corners on the Full camera view first.\n\n"
+      + "Play-area corners have to be in the camera's own pixels.");
+  }
   const widthMm = parseFloat(document.getElementById("areaWidthMm").value);
   const heightMm = parseFloat(document.getElementById("areaHeightMm").value);
   const pxPerMm = parseFloat(pxPerMmInput.value);
