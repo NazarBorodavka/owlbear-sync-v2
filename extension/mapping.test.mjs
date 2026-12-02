@@ -168,5 +168,71 @@ function autoMatchByName(mappingByName, tracked, virtualTokens) {
         Object.keys(p.target).join() === "1");
 }
 
+// --- the rename that ate its own pairing ------------------------------
+// An earlier build copied the tracker's name onto the paired token. With
+// pairing keyed by name, that renamed the very thing it was keyed on:
+// pair marker 4 ("Aragorn") to a token called "Gandalf", store
+// "Gandalf", rename the token to "Aragorn", and nothing called "Gandalf"
+// exists any more. The token unmapped itself seconds after being mapped,
+// and auto-match would not re-pair it because a pairing already existed.
+{
+  // Reproduce the break.
+  const pairing = { "4": "Gandalf" };
+  const renamed = [{ id: "tok", name: "Aragorn" }];   // renamed by old build
+  check("the stale pairing resolves to nothing (the reported bug)",
+        Object.keys(resolveMapping(pairing, renamed)).length === 0);
+
+  const tracked = [{ marker_id: 4, name: "Aragorn" }];
+  check("auto-match will not fix it, because a pairing already exists",
+        autoMatchByName({ ...pairing }, tracked, renamed) === false);
+
+  // The repair pass, mirroring repairRenamedPairings().
+  function repair(mappingByName, resolved, tracked, virtualTokens) {
+    let changed = false;
+    const claimed = new Set(Object.values(resolved));
+    const byName = new Map();
+    for (const vt of virtualTokens) {
+      const n = itemName(vt).trim().toLowerCase();
+      if (n && !byName.has(n)) byName.set(n, vt);
+    }
+    for (const pt of tracked) {
+      const key = String(pt.marker_id);
+      const stored = mappingByName[key];
+      if (!stored || resolved[key] || !pt.name) continue;
+      const cand = byName.get(String(pt.name).trim().toLowerCase());
+      if (!cand || claimed.has(cand.id)) continue;
+      if (String(stored).trim().toLowerCase()
+          === String(pt.name).trim().toLowerCase()) continue;
+      mappingByName[key] = itemName(cand);
+      claimed.add(cand.id);
+      changed = true;
+    }
+    return changed;
+  }
+
+  const fixing = { "4": "Gandalf" };
+  const resolved = resolveMapping(fixing, renamed);
+  check("the repair pass re-points it", repair(fixing, resolved, tracked, renamed));
+  check("...to the name the token actually has now", fixing["4"] === "Aragorn");
+  check("...so it resolves again",
+        resolveMapping(fixing, renamed)["4"] === "tok");
+
+  // It must NOT touch a deliberate pairing whose token is merely absent
+  // from this scene -- that one has to keep waiting, not get hijacked.
+  const absent = { "4": "Gandalf" };
+  const otherScene = [{ id: "x", name: "Someone Else" }];
+  const r2 = resolveMapping(absent, otherScene);
+  check("a pairing whose token is simply absent is left alone",
+        repair(absent, r2, tracked, otherScene) === false
+        && absent["4"] === "Gandalf");
+
+  // Nor steal a token another marker already drives.
+  const two = { "4": "Gandalf", "1": "Aragorn" };
+  const items = [{ id: "a", name: "Aragorn" }];
+  const r3 = resolveMapping(two, items);
+  check("it will not steal a token another marker already holds",
+        repair(two, r3, tracked, items) === false && two["4"] === "Gandalf");
+}
+
 console.log(fail ? `\n  ${fail} FAILED` : "\n  all mapping checks passed");
 process.exit(fail ? 1 : 0);

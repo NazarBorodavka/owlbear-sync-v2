@@ -493,7 +493,53 @@ async function onSample(data) {
 //
 // It never overrides a pairing already recorded -- manual choices and
 // earlier matches win, so this only ever fills gaps.
+// Repairs pairings broken by the rename this extension used to do.
+//
+// An earlier build copied the tracker's name onto the paired token. Where
+// the token had a different name, that left the pairing pointing at a
+// name nothing has any more -- and because a pairing existed,
+// autoMatchByName would not step in. The token stayed unmapped until the
+// GM re-picked it by hand.
+//
+// Recoverable without asking, because the old rename always set the item
+// to the MARKER's own name: so a pairing that resolves to nothing, whose
+// marker name does match a token no other marker has claimed, is almost
+// certainly this damage, and re-pointing it is what the GM would do
+// anyway. Deliberately narrow -- it only touches pairings that currently
+// resolve to NOTHING, so a deliberate choice whose token is merely
+// absent from this scene is left alone to start working again when that
+// scene comes back.
+function repairRenamedPairings() {
+  let changed = false;
+  const claimed = new Set(Object.values(mapping));
+  const byName = new Map();
+  for (const vt of virtualTokens) {
+    const n = itemName(vt).trim().toLowerCase();
+    if (n && !byName.has(n)) byName.set(n, vt);
+  }
+  for (const pt of latestPhysicalTokens) {
+    const key = String(pt.marker_id);
+    const stored = mappingByName[key];
+    if (!stored || mapping[key] || !pt.name) continue;   // absent or fine
+    const cand = byName.get(String(pt.name).trim().toLowerCase());
+    if (!cand || claimed.has(cand.id)) continue;
+    if (String(stored).trim().toLowerCase()
+        === String(pt.name).trim().toLowerCase()) continue;   // already right
+    console.info(`Re-pointing marker ${key} from "${stored}" to `
+                 + `"${itemName(cand)}" -- an older build had renamed the `
+                 + `token out from under the pairing.`);
+    mappingByName[key] = itemName(cand);
+    claimed.add(cand.id);
+    changed = true;
+  }
+  if (changed) {
+    resolveMapping();
+    saveMappingDebounced();
+  }
+}
+
 function autoMatchByName() {
+  repairRenamedPairings();
   let changed = false;
   const haveName = new Set(
     Object.values(mappingByName).map((n) => String(n).trim().toLowerCase()));
@@ -850,29 +896,40 @@ async function pushTick() {
       targetItem.position.x - scenePoint.x,
       targetItem.position.y - scenePoint.y
     );
-    const needsNameUpdate =
-      tgt.name && targetItem.name !== tgt.name &&
-      !(targetItem.text && targetItem.text.plainText === tgt.name);
-    // Below the threshold the easing has effectively arrived, so this
-    // also stops the ticking once everything is at rest -- no endless
-    // sub-pixel writes to a scene nobody is moving.
-    if (dist > MIN_MOVE_SCENE_UNITS || needsNameUpdate) {
-      updates.push({ id: itemId, position: scenePoint, name: tgt.name });
+    // POSITION ONLY. This must never write item.name.
+    //
+    // It used to copy the tracker's name onto the token, from back when
+    // pairing was keyed by item id and the rename was a harmless
+    // convenience. Once pairing became keyed by NAME that same rename
+    // destroyed the thing it was keyed on: pair marker 4 ("Aragorn") to
+    // a token called "Gandalf", the pairing records "Gandalf", the next
+    // push renames the token to "Aragorn", and resolution can no longer
+    // find any token called "Gandalf". The token unmaps itself seconds
+    // after being mapped, and auto-match will not re-pair it because a
+    // pairing already exists. A feature that quietly broke the feature
+    // that replaced it.
+    //
+    // It is also simply not the extension's business: the GM named that
+    // token, and the tracker's name is already shown against the marker
+    // in the pairing panel, which is where it is needed.
+    //
+    // Below the threshold the interpolation has effectively arrived, so
+    // this also stops the ticking once everything is at rest -- no
+    // endless sub-pixel writes to a scene nobody is moving.
+    if (dist > MIN_MOVE_SCENE_UNITS) {
+      updates.push({ id: itemId, position: scenePoint });
     }
   }
 
   if (updates.length === 0) return;
+  const byId = new Map(updates.map((u) => [u.id, u]));
   await OBR.scene.items.updateItems(
     updates.map((u) => u.id),
     (items) => {
       for (const item of items) {
-        const u = updates.find((x) => x.id === item.id);
+        const u = byId.get(item.id);
         if (!u) continue;
         item.position = u.position;
-        if (u.name) {
-          item.name = u.name;
-          if (item.text) item.text.plainText = u.name;
-        }
       }
     }
   );
