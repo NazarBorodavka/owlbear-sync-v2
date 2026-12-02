@@ -88,13 +88,27 @@ class PlayAreaCalibration:
 
     @classmethod
     def from_dict(cls, d):
-        # flip_180 absent means "saved before the field existed". Treated
-        # as False so such a calibration keeps the exact behaviour it had
-        # -- including one an operator had already corrected by hand, by
-        # clicking the corners the other way round.
+        # flip_180 absent means "saved before the field existed", and is
+        # read as TRUE -- the orientation this installation actually has.
+        #
+        # This was False at first, to protect a calibration an operator
+        # might already have corrected by hand with the old rotate-by-180
+        # action (which reordered the corners), since defaulting True
+        # would half-turn such a frame back to being wrong. That reasoning
+        # over-weighted a hypothetical against the certain case: a
+        # calibration saved before the flag existed, on the rig this is
+        # built for, is inverted and needs the flip. The evidence settled
+        # it -- after shipping the False default, positions were still
+        # reported inverted, which can only mean the hand correction had
+        # not been applied.
+        #
+        # An explicit False still wins, and after this change that is the
+        # only way a saved calibration can carry one, because the field is
+        # always written out now. So the ambiguity is one-time: anything
+        # saved from here on says what it means.
         return cls(d["corners_px"], d["width_mm"], d["height_mm"],
                   d["px_per_mm"], homography=d.get("homography"),
-                  flip_180=d.get("flip_180", False))
+                  flip_180=d.get("flip_180", True))
 
     def to_dict(self):
         return {"corners_px": self.corners_px, "width_mm": self.width_mm,

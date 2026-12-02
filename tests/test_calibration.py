@@ -209,27 +209,42 @@ def test_playarea_flip_orients_the_metric_frame():
           "calibrations, is idempotent and survives a reload")
 
 
-def test_playarea_without_the_flag_is_read_as_unflipped():
-    """Migration safety.
+def test_playarea_without_the_flag_is_read_as_flipped():
+    """A calibration saved before flip_180 existed is read as FLIPPED.
 
-    A calibration saved before flip_180 existed may already have been
-    corrected by hand -- by clicking the corners the other way round --
-    so defaulting the missing field to True would silently half-turn a
-    frame that was already right. Absent must therefore mean False, even
-    though a NEW calibration defaults to True.
+    This was the other way round at first, to protect a calibration an
+    operator might already have corrected by hand using the old
+    rotate-by-180 action. That weighed a hypothetical against the certain
+    case and lost: on this rig, a calibration predating the flag is
+    inverted and needs the half-turn, which is exactly what was observed
+    after shipping the cautious default.
+
+    An explicit False is still honoured, and is now the only way a saved
+    calibration can carry one, because to_dict always writes the field.
     """
     legacy = {
         "corners_px": [[0, 0], [100, 0], [100, 60], [0, 60]],
         "width_mm": 905.0, "height_mm": 510.0, "px_per_mm": 3.5,
     }
     cal = PlayAreaCalibration.from_dict(legacy)
-    assert cal.flip_180 is False, "absent flip_180 must not change behaviour"
+    assert cal.flip_180 is True, "a pre-flag calibration needs the half-turn"
     q = cal.H @ np.array([0.0, 0.0, 1.0])
     q /= q[2]
-    assert abs(q[0]) < 4.0 and abs(q[1]) < 4.0, (q[0], q[1])
-    # And the field is written back out, so the ambiguity is one-time.
-    assert cal.to_dict()["flip_180"] is False
-    print("  a calibration saved without the flag keeps its old meaning")
+    # Camera origin lands at the far corner of the play area.
+    assert abs(q[0] / 3.5 - 905.0) < 2.0, q[0] / 3.5
+    assert abs(q[1] / 3.5 - 510.0) < 2.0, q[1] / 3.5
+
+    # An explicit False is respected rather than overridden.
+    explicit = PlayAreaCalibration.from_dict({**legacy, "flip_180": False})
+    assert explicit.flip_180 is False, "an explicit False must be honoured"
+    q2 = explicit.H @ np.array([0.0, 0.0, 1.0])
+    q2 /= q2[2]
+    assert abs(q2[0]) < 4.0 and abs(q2[1]) < 4.0
+
+    # The field is always written back, so the ambiguity is one-time.
+    assert cal.to_dict()["flip_180"] is True
+    print("  a calibration saved without the flag is read as flipped; an "
+          "explicit False still wins")
 
 
 if __name__ == "__main__":
@@ -241,5 +256,5 @@ if __name__ == "__main__":
     test_playarea_homography_roundtrip()
     test_detector_calibration_and_pipeline_build()
     test_playarea_flip_orients_the_metric_frame()
-    test_playarea_without_the_flag_is_read_as_unflipped()
+    test_playarea_without_the_flag_is_read_as_flipped()
     print("\nall calibration tests passed")

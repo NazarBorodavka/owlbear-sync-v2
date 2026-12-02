@@ -435,6 +435,12 @@ class TrackerRuntime:
             return {
                 "tokens": list(self._latest_tokens),
                 "motion_track": bool(self.motion_track),
+                # Exposed on the public feed so "are the coordinates
+                # half-turned" is answerable without logging in -- the
+                # same reason /api/version is public. Diagnosing an
+                # inverted table should not need a password.
+                "flip_180": (self.session.playarea.flip_180
+                             if self.session.playarea is not None else None),
                 # Monotonic frame counter. A consumer passes the last one
                 # it saw back as ?since= to block until there is a newer
                 # one; see wait_for_frame.
