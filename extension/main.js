@@ -841,29 +841,53 @@ async function refreshAnchorContext() {
   }
 }
 
-// REVERTED to a per-axis mapping, because one scale measurably made it
-// worse on the real table.
+// One scale for both axes, taken from the WIDTH.
 //
-// The reasoning for one scale still looks right on paper -- a projector
-// does not stretch one axis more than the other -- but it was argued
-// from a model of the setup rather than from measurements of it, and
-// the table disagreed. Three different models have now been wrong about
-// this, so the next change waits for numbers: see diagLine below, which
-// reports the viewport, the rect and the scale each axis actually ends
-// up with.
+// Derived from measurements this time, not from a model of the setup.
+// Reported off the real table:
+//
+//   play area        895 x 505 mm        aspect 1.7723
+//   map viewport    1920 x 993 px        aspect 1.9336
+//   scene units/mm   X 3.91318  Y 3.58673   ratio 0.91658
+//
+// Vertical millimetres were 8.3% SMALLER than horizontal ones, so
+// tokens under-moved up and down: nothing at the centre, 10.5mm
+// halfway out, 21.1mm at the edges. That is the misalignment.
+//
+// Why the width is the honest axis, and not min() of the two. The map
+// viewport is 1920x993 because browser chrome and Owlbear's toolbars
+// eat HEIGHT; the cast window has the same 1920 pixels across and keeps
+// its full 1080 down. The two clients therefore agree on width and
+// disagree on height, which is exactly why horizontal placement was
+// always perfect and only vertical drifted. Checking it the other way:
+// the cast's 1080px is 1970.0 scene units tall, and the play area at
+// the width-derived scale needs 1976.2 -- 0.31% apart.
+//
+// min() was tried and made it worse in both directions, which is
+// consistent rather than mysterious: the viewport is WIDER in aspect
+// than the play area, so min() picked height, shrank the one axis that
+// was already correct by 8.3%, and left the broken one alone.
+//
+// About the centre, because that is the point two synced clients share
+// -- and the reason the middle of the table was always right.
 async function mmToScene(xMm, yMm, ctx) {
   if (ctx.mode === "projector") {
+    const r = ctx.rect;
+    const k = r.w / ctx.widthMm;
     return {
-      x: ctx.rect.x + (xMm / ctx.widthMm) * ctx.rect.w,
-      y: ctx.rect.y + (yMm / ctx.heightMm) * ctx.rect.h,
+      x: r.x + r.w / 2 + (xMm - ctx.widthMm / 2) * k,
+      y: r.y + r.h / 2 + (yMm - ctx.heightMm / 2) * k,
     };
   }
   if (ctx.mode === "viewport") {
+    const k = ctx.w / ctx.widthMm;
     return OBR.viewport.inverseTransformPoint({
-      x: (xMm / ctx.widthMm) * ctx.w,
-      y: (yMm / ctx.heightMm) * ctx.h,
+      x: ctx.w / 2 + (xMm - ctx.widthMm / 2) * k,
+      y: ctx.h / 2 + (yMm - ctx.heightMm / 2) * k,
     });
   }
+  // Scene anchoring is already isotropic and is anchored on the map
+  // origin by definition -- it exists to be independent of any view.
   return { x: xMm * ctx.pxPerMm, y: yMm * ctx.pxPerMm };
 }
 
@@ -2256,10 +2280,13 @@ async function placementDiagnostics() {
   }
   const ctx = anchorCtx;
   if (ctx && ctx.mode === "projector" && ctx.rect) {
-    const sx = ctx.rect.w / ctx.widthMm, sy = ctx.rect.h / ctx.heightMm;
-    add("scene units per mm X", sx.toExponential(5));
-    add("scene units per mm Y", sy.toExponential(5));
-    add("Y/X ratio", (sy / sx).toFixed(5) + "   (1.0 = square)");
+    // What the mapping USES, not what each axis would give on its own.
+    const k = ctx.rect.w / ctx.widthMm;
+    const wouldBeY = ctx.rect.h / ctx.heightMm;
+    add("scene units per mm", k.toExponential(5) + "   (both axes)");
+    add("height-derived would be", wouldBeY.toExponential(5));
+    add("Y/X ratio", "1.00000   (1.0 = square)");
+    add("corrected by", ((k / wouldBeY - 1) * 100).toFixed(2) + "% vertically");
   } else if (ctx && ctx.mode === "viewport") {
     const sx = ctx.w / ctx.widthMm, sy = ctx.h / ctx.heightMm;
     add("px per mm X", sx.toExponential(5));

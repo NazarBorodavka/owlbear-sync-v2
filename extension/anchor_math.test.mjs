@@ -212,11 +212,76 @@ for (const [name, inv] of [
   }
 }
 
-// NOTE: a one-scale-for-both-axes mapping was tried here and REVERTED.
-// It is the physically sensible model -- a projector does not stretch
-// one axis more than the other -- and it measurably made alignment
-// worse on the real table. No test asserts either model until there are
-// measurements to derive one from; see placementDiagnostics in main.js.
+// --- one scale, taken from the width ----------------------------------
+// These are the numbers reported off the real table, not invented:
+//
+//   play area        895 x 505 mm            aspect 1.7723
+//   map viewport    1920 x 993 px            aspect 1.9336
+//   visible rect    3502.3 x 1811.3
+//   per-axis scales  X 3.91318  Y 3.58673    ratio 0.91658
+//
+// Vertical millimetres were 8.3% smaller than horizontal ones, so
+// tokens under-moved up and down. The map viewport is short because
+// browser chrome and toolbars eat height; the cast window has the same
+// width and keeps its full height, so the two clients agree on width
+// and disagree on height -- which is why horizontal was always right.
+{
+  const PA = { w: 895, h: 505 };
+  const rect = { x: 202.8, y: 505.7, w: 3502.3, h: 1811.3 };
+  const old = (xMm, yMm) => ({
+    x: rect.x + (xMm / PA.w) * rect.w,
+    y: rect.y + (yMm / PA.h) * rect.h,
+  });
+  const now = (xMm, yMm) => {
+    const k = rect.w / PA.w;
+    return { x: rect.x + rect.w / 2 + (xMm - PA.w / 2) * k,
+             y: rect.y + rect.h / 2 + (yMm - PA.h / 2) * k };
+  };
+
+  // THE constraint: horizontal was already correct, so it must not move
+  // by so much as a rounding error. This is what min() violated.
+  let worstX = 0;
+  for (let i = 0; i <= 20; i++) {
+    const xMm = (i / 20) * PA.w;
+    worstX = Math.max(worstX, Math.abs(now(xMm, 0).x - old(xMm, 0).x));
+  }
+  console.log(`  horizontal moved by at most ${worstX.toExponential(2)} scene units`);
+  check("the horizontal mapping is left exactly as it was", worstX < 1e-9);
+
+  // min() is what the previous attempt used, and the viewport is WIDER
+  // in aspect than the play area, so it picks height -- shrinking the
+  // one axis that was right.
+  const kMin = Math.min(rect.w / PA.w, rect.h / PA.h);
+  const kWidth = rect.w / PA.w;
+  console.log(`  min() would pick ${kMin.toFixed(5)} vs width ${kWidth.toFixed(5)}`
+            + `  -> X shrunk ${((1 - kMin / kWidth) * 100).toFixed(1)}%`);
+  check("min() picks the WRONG axis for this viewport", kMin < kWidth - 1e-9);
+
+  // The vertical correction, in millimetres on the table.
+  const k = rect.w / PA.w;
+  const edgeErr = Math.abs(now(0, 0).y - old(0, 0).y) / k;
+  const halfErr = Math.abs(now(0, PA.h / 4).y - old(0, PA.h / 4).y) / k;
+  console.log(`  vertical correction: ${edgeErr.toFixed(1)}mm at the edge, `
+            + `${halfErr.toFixed(1)}mm halfway out`);
+  check("the correction is ~21mm at the edge", Math.abs(edgeErr - 21.1) < 0.5);
+  check("and nothing at the centre",
+        Math.abs(now(PA.w / 2, PA.h / 2).y - old(PA.w / 2, PA.h / 2).y) < 1e-9);
+
+  // A millimetre is now the same distance whichever way it is measured.
+  const o = now(0, 0), ax = now(100, 0), ay = now(0, 100);
+  check("100mm across covers the same distance as 100mm down",
+        Math.abs(Math.hypot(ax.x - o.x, ax.y - o.y)
+               - Math.hypot(ay.x - o.x, ay.y - o.y)) < 1e-9);
+
+  // Cross-check: the cast's own height at this scale should fit the
+  // play area, which is what makes the width the right axis to trust.
+  const castRectH = 1080 / 0.548212;
+  const needed = PA.h * k;
+  console.log(`  cast 1080px = ${castRectH.toFixed(1)} units; play area needs `
+            + `${needed.toFixed(1)}  (${(100 * Math.abs(castRectH - needed) / castRectH).toFixed(2)}% apart)`);
+  check("the width-derived scale fits the cast's actual height",
+        Math.abs(castRectH - needed) / castRectH < 0.01);
+}
 
 console.log(fail ? `\n  ${fail} FAILED` : "\n  all anchor-math checks passed");
 process.exit(fail ? 1 : 0);
