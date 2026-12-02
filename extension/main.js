@@ -74,6 +74,23 @@ const EXTRAPOLATE_FRAC = 0.5;
 // readings arrive with a nonsense gap (clock step, long occlusion).
 const MIN_LEG_MS = 40;
 const MAX_LEG_MS = 500;
+// The fastest the TOKEN is ever drawn moving, whatever the camera says.
+//
+// A leg's duration comes from the decode interval, which is right only
+// when the camera watched the whole move: the token then travels at the
+// speed the mini did, which is the point. It is wrong when the camera
+// saw only the two ENDS of a move. Lift a mini over a wall and set it
+// down 300mm away and it reappears in the very next frame, so the
+// interval says ~95ms and the token is asked to cover 300mm in 95ms --
+// 3.2m/s. Measured on the real table: 458mm in 120ms, and 201mm in
+// 197ms. Both of those are animated, and both are over so fast that
+// they read as exactly the teleport the animation exists to replace.
+//
+// So a leg also gets a floor, long enough to hold the rendered speed
+// under this. Continuous tracking is untouched, because real dragging
+// never asks for more: at 10fps even a brisk 600mm/s drag covers 60mm
+// per sample, which still gets replayed in the 95ms it actually took.
+const MAX_RENDER_MM_PER_S = 600.0;
 // Padding on the FALLBACK leg duration, used only when a reading
 // carries no decode timestamp (an older tracker).
 //
@@ -724,7 +741,19 @@ let renderVel = {};
 let lastRenderAt = {};
 // How long a marker must go unreported before its interpolation state is
 // forgotten. Comfortably longer than the occasional dropped frame.
-const STALE_MARKER_MS = 3000;
+// How long a marker must be unseen before its motion state is thrown
+// away. Once it is, the next sighting has nowhere to animate FROM and
+// has to snap -- so this is also the longest a mini can be off the
+// table and still glide back to wherever it is put down.
+//
+// 3s was too short, because it was set against "a marker blinking out
+// for one frame" without considering the other end. A mini spends 1-2s
+// in the air on an ordinary move (measured), and much longer than that
+// whenever its owner picks it up, looks at the map and decides -- which
+// is most of what happens at a real table. Every one of those came back
+// as a teleport. Nothing is spent on remembering for longer: pushTick
+// stops writing a token as soon as its leg finishes.
+const STALE_MARKER_MS = 15000;
 
 function noteSampleArrived() {
   const now = performance.now();
@@ -968,10 +997,13 @@ function updateTargets() {
       // camera cadence, server load and network jitter, none of which
       // the hand knows about.
       let durMs = (sampleIntervalMs || DEFAULT_SAMPLE_MS) * LEG_HEADROOM;
-      if (gapMs > 0) {
-        if (gapMs >= MIN_LEG_MS && gapMs <= MAX_LEG_MS) durMs = gapMs;
-        else if (gapMs > MAX_LEG_MS) durMs = MAX_LEG_MS;
-      }
+      if (gapMs >= MIN_LEG_MS) durMs = Math.min(gapMs, MAX_LEG_MS);
+      // Stretch the leg if replaying it at the measured interval would
+      // outrun MAX_RENDER_MM_PER_S -- see there for why that happens.
+      // MAX_LEG_MS still caps it, so a very long carry glides for half a
+      // second rather than for as long as it would physically take.
+      const slowest = (dist / MAX_RENDER_MM_PER_S) * 1000;
+      if (slowest > durMs) durMs = Math.min(slowest, MAX_LEG_MS);
       lastMeasuredAt[key] = pt.measured_at;
 
       const dx = pt.x_mm - at.x, dy = pt.y_mm - at.y;

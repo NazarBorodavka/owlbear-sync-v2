@@ -141,12 +141,16 @@ const speeds = (xs) => xs.slice(1).map((v, i) => v - xs[i]);
 // The whole point: the virtual token should take as long as the real one
 // did, so it moves at the hand's speed rather than the network's.
 {
-  const MIN = 40, MAX = 500;
-  const pick = (prevMeas, meas, fallback) => {
+  const MIN = 40, MAX = 500, MAX_RENDER = 600;
+  // dist matters now: the interval decides the duration only while the
+  // result is a speed anyone can follow.
+  const pick = (prevMeas, meas, fallback, dist = 0) => {
     const realMs = (meas - prevMeas) * 1000;
-    if (realMs >= MIN && realMs <= MAX) return realMs;
-    if (realMs > MAX) return MAX;
-    return fallback;
+    let dur = fallback;
+    if (realMs >= MIN) dur = Math.min(realMs, MAX);
+    const slowest = (dist / MAX_RENDER) * 1000;
+    if (slowest > dur) dur = Math.min(slowest, MAX);
+    return dur;
   };
   // Tolerance, not equality: (10.1 - 10.0) * 1000 is 100.00000000000009
   // in binary floating point, and the leg duration is a duration in ms,
@@ -157,7 +161,31 @@ const speeds = (xs) => xs.slice(1).map((v, i) => v - xs[i]);
         Math.abs(pick(10.0, 10.4, 999) - 400) < 1e-9);
   check("an absurd 3s gap is capped, not replayed in slow motion",
         pick(10.0, 13.0, 999) === MAX);
-  check("a sub-40ms gap falls back rather than sprinting", pick(10.0, 10.01, 123) === 123);
+  check("a sub-40ms gap falls back rather than sprinting",
+        pick(10.0, 10.01, 123) === 123);
+
+  // A real drag must NOT be slowed down by the floor: the whole design
+  // is that the token moves at the hand's speed, and 60mm per 100ms
+  // sample is 600mm/s, right at the ceiling.
+  check("a brisk 60mm/sample drag still replays at the measured interval",
+        Math.abs(pick(10.0, 10.1, 999, 60) - 100) < 1e-6);
+
+  // The two measured steps that were animated but looked instant. Both
+  // must now be stretched well past their decode interval.
+  const flick = pick(10.0, 10.1199, 999, 458.8);
+  const slide = pick(10.0, 10.1972, 999, 200.9);
+  console.log(`  458.8mm/120ms -> ${flick.toFixed(0)}ms leg `
+            + `(${(458.8 / flick * 1000).toFixed(0)}mm/s rendered)`);
+  console.log(`  200.9mm/197ms -> ${slide.toFixed(0)}ms leg `
+            + `(${(200.9 / slide * 1000).toFixed(0)}mm/s rendered)`);
+  check("a 458mm jump in one frame is stretched to the cap, not flicked",
+        flick === MAX);
+  check("a 201mm jump is stretched past its 197ms interval",
+        slide > 300 && slide <= MAX);
+  // And nothing is ever stretched beyond the ceiling, so the lag a glide
+  // adds stays bounded no matter how far the mini was carried.
+  check("even a whole-table carry is capped at MAX_LEG_MS",
+        pick(10.0, 12.0, 999, 905) === MAX);
 }
 
 // --- bounded coasting past the end ------------------------------------
