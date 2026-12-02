@@ -29,6 +29,13 @@ from ..detect import Detector, MAX_RESID_FRAC
 # moving token were measured at, so it separates without clipping
 # legitimate motion.
 BACKGROUND_MARGIN = 0.10
+# The least a gate may clear the measured background ceiling by. A gate
+# at or below bg_p99 does not separate anything: it admits bare table as
+# readable markers, which is the ghost-token failure this whole stage
+# exists to prevent. Reaching for this value means the two distributions
+# overlap and the calibration should be reported as not separable rather
+# than quietly handing back a permissive number.
+MIN_BACKGROUND_SEPARATION = 0.02
 from ..decode import Matcher, MIN_PEAK, MIN_MARGIN
 
 
@@ -65,7 +72,8 @@ class DetectorCalibration:
         return det, mat
 
 
-def calibrate_from_frames(frames, geom, px_per_mm, codebook, expected_ids=None):
+def calibrate_from_frames(frames, geom, px_per_mm, codebook, expected_ids=None,
+                          expected_count=None):
     """frames: list of rectified (metric top-down) grayscale images, each
     showing the operator's real markers on the table -- ideally several
     seconds' worth so camera noise and small movements are represented,
@@ -84,7 +92,17 @@ def calibrate_from_frames(frames, geom, px_per_mm, codebook, expected_ids=None):
     all_peaks, all_margins, seen_ids = [], [], set()
     bg_peaks = []
     per_frame_counts = []
-    n_expected = len(expected_ids) if expected_ids else None
+    # How many of each frame's detections are real markers.
+    #
+    # Without this the keep rule below falls back to "everything scoring
+    # over 0.3", which is the very rule the comment there says must not
+    # be used, because a real table serves up background detections that
+    # clear it easily. Nothing in the UI ever supplied expected_ids, so
+    # that fallback was in fact the only path ever taken: on this rig
+    # 4 detections per frame were folded into the marker distribution
+    # for 3 actual markers, dragging its 5th percentile down to 0.553
+    # and the gate with it.
+    n_expected = expected_count or (len(expected_ids) if expected_ids else None)
     rng = np.random.default_rng(0)
     for frame in frames:
         dets = det.detect(frame)
@@ -176,16 +194,39 @@ def calibrate_from_frames(frames, geom, px_per_mm, codebook, expected_ids=None):
         # that, and keep the marker floor only as a sanity ceiling so the
         # gate can never exceed what the markers themselves achieve.
         min_peak = float(np.clip(bg_p99 + BACKGROUND_MARGIN, 0.5, 0.90))
-        min_peak = min(min_peak, p5_peak * 0.95)
+        # The marker ceiling keeps the gate from being set somewhere the
+        # markers themselves never reach. But it must not drag the gate
+        # DOWN THROUGH the background ceiling, which is what it used to
+        # do -- and note it can only ever bite in that direction, since
+        # when the ceiling is above the anchor the min() changes nothing.
+        #
+        # Observed on this rig: bg_p99 0.707 and a marker p5 of 0.553
+        # (itself contaminated, see the keep rule above) gave a ceiling
+        # of 0.526 and so a gate of 0.526 -- 0.18 BELOW the background
+        # ceiling. At that gate a large share of bare-table reads decode
+        # as valid markers, which is exactly the ghost-token behaviour
+        # the background anchor was introduced to stop.
+        ceiling = p5_peak * 0.95
+        if ceiling < min_peak:
+            min_peak = float(max(ceiling, bg_p99 + MIN_BACKGROUND_SEPARATION))
+        separable = bool(p5_peak > bg_p99 + MIN_BACKGROUND_SEPARATION)
     else:
         bg_p99 = None
+        separable = None
         min_peak = float(np.clip(p5_peak * 0.85, 0.5, 0.90))
     min_margin = float(np.clip(p5_margin * 0.7, 0.08, 0.15))
 
     report = {
+        # Whether the markers outscore the bare table at all. False means
+        # no threshold can separate them and the gate below is a
+        # least-bad compromise, not a working calibration -- the cure is
+        # better contrast (IR filter, lighting, print quality), not a
+        # different number.
+        "separable": separable,
         "frames": len(frames),
         "markers_seen": sorted(seen_ids),
         "expected_ids": sorted(expected_ids) if expected_ids else None,
+        "expected_count": n_expected,
         "missing_ids": sorted(set(expected_ids) - seen_ids) if expected_ids else [],
         "detections_per_frame": {"min": min(per_frame_counts), "max": max(per_frame_counts),
                                  "median": float(np.median(per_frame_counts))},

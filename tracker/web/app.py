@@ -431,6 +431,13 @@ def _register_routes(app):
         data = request.json or {}
         duration_s = float(data.get("duration_s", 3.0))
         expected_ids = set(data.get("expected_ids", [])) or None
+        # How many markers the operator has actually put on the table.
+        # Without it only the 0.3 fallback separates markers from
+        # background, and background wins often enough to set the gate.
+        try:
+            expected_count = int(data.get("expected_count") or 0) or None
+        except (TypeError, ValueError):
+            expected_count = None
 
         if app.runtime.capture is None:
             return jsonify({"error": "camera is not connected -- start tracking first"}), 400
@@ -449,7 +456,8 @@ def _register_routes(app):
 
         try:
             cal, report = app.runtime.session.calibrate_detector(
-                frames, expected_ids=expected_ids)
+                frames, expected_ids=expected_ids,
+                expected_count=expected_count)
         except ValueError as e:
             return jsonify({"error": str(e)}), 400
         app.runtime.rebuild_pipeline()

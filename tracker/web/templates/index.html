@@ -114,6 +114,14 @@
       </p>
       <label>Capture duration (seconds)</label>
       <input id="detectorDuration" type="number" value="3" />
+      <label>Markers on the table</label>
+      <input id="detectorExpected" type="number" min="1" max="6" value="3" />
+      <p class="hint">
+        How many printed markers are actually out there. Without it the
+        measurement cannot tell a real marker from a patch of bare table
+        that happens to score well, counts the table as a marker, and
+        sets the threshold too low to keep ghosts out.
+      </p>
       <div class="row">
         <button id="calibrateDetectorBtn">Measure &amp; Calibrate</button>
         <button id="resetDetectorBtn" class="secondary">Reset to Defaults</button>

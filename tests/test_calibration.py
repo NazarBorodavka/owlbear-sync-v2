@@ -247,6 +247,62 @@ def test_playarea_without_the_flag_is_read_as_flipped():
           "explicit False still wins")
 
 
+def test_peak_gate_never_lands_below_the_background_ceiling():
+    """A gate at or under the measured background ceiling separates
+    nothing -- it admits bare table as readable markers, which is the
+    ghost-token failure the background anchor exists to prevent.
+
+    These are the numbers off the real rig, where the marker ceiling
+    dragged the gate to 0.526 against a background p99 of 0.707: 0.18
+    BELOW the thing it is supposed to clear.
+    """
+    from tracker.vision.calibration.detector_tune import (
+        BACKGROUND_MARGIN, MIN_BACKGROUND_SEPARATION)
+
+    def gate(bg_p99, p5_peak):
+        m = float(np.clip(bg_p99 + BACKGROUND_MARGIN, 0.5, 0.90))
+        ceiling = p5_peak * 0.95
+        if ceiling < m:
+            m = float(max(ceiling, bg_p99 + MIN_BACKGROUND_SEPARATION))
+        return m
+
+    bg, p5 = 0.7069411402758392, 0.5533470734574679
+    g = gate(bg, p5)
+    old_g = min(float(np.clip(bg + BACKGROUND_MARGIN, 0.5, 0.90)), p5 * 0.95)
+    print(f"  overlapping case: gate {g:.4f} vs background p99 {bg:.4f} "
+          f"({g - bg:+.3f}); the old rule gave {old_g:.4f} ({old_g - bg:+.3f})")
+    assert g > bg, "the gate admits the bare table"
+    assert old_g < bg, "fixture no longer reproduces the regression"
+
+    # Healthy separation: the background anchor should win untouched, so
+    # the fix must not make a good rig stricter than it was.
+    bg2, p52 = 0.70, 0.95
+    g2 = gate(bg2, p52)
+    assert abs(g2 - (bg2 + BACKGROUND_MARGIN)) < 1e-9, (
+        f"a well-separated rig should sit at the background anchor, got {g2}")
+    print(f"  well-separated case: gate {g2:.4f} = background + "
+          f"{BACKGROUND_MARGIN}")
+
+    # And the gate is never allowed to exceed the hard ceiling.
+    assert gate(0.95, 0.99) <= 0.90
+
+
+def test_detector_calibration_counts_only_the_markers_that_are_there():
+    """Without a count, the keep rule falls back to 'everything over
+    0.3', which on a real table folds background detections into the
+    marker distribution and drags the gate down. Nothing in the UI ever
+    sent one, so that fallback was the only path taken."""
+    import inspect
+    from tracker.vision.calibration import detector_tune
+    sig = inspect.signature(detector_tune.calibrate_from_frames)
+    assert "expected_count" in sig.parameters, (
+        "there is no way to say how many markers are on the table")
+    from tracker.vision.calibration.session import CalibrationSession
+    assert "expected_count" in inspect.signature(
+        CalibrationSession.calibrate_detector).parameters
+    print("  an explicit marker count can be supplied end to end")
+
+
 def test_lens_applies_at_a_resolution_it_was_not_calibrated_at():
     """The dashboard captures checkerboards from the 960px-wide preview
     while the tracker rectifies the camera's native 3840x2160 frames.
@@ -349,6 +405,8 @@ if __name__ == "__main__":
     test_detector_calibration_and_pipeline_build()
     test_playarea_flip_orients_the_metric_frame()
     test_playarea_without_the_flag_is_read_as_flipped()
+    test_peak_gate_never_lands_below_the_background_ceiling()
+    test_detector_calibration_counts_only_the_markers_that_are_there()
     test_lens_applies_at_a_resolution_it_was_not_calibrated_at()
     test_lens_keeps_the_resolution_it_was_calibrated_at()
     test_undistort_points_follows_the_resolution_of_the_points()

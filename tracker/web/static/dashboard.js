@@ -462,13 +462,23 @@ document.getElementById("clearLensBtn").addEventListener("click", async () => {
 // ---------------------------------------------------------------------
 document.getElementById("calibrateDetectorBtn").addEventListener("click", async () => {
   const duration = parseFloat(document.getElementById("detectorDuration").value);
+  const expected = parseInt(document.getElementById("detectorExpected").value, 10);
   document.getElementById("detectorResult").textContent = "Capturing...";
   try {
     const report = await api("/api/calibration/detector", {
       method: "POST",
-      body: JSON.stringify({ duration_s: duration }),
+      body: JSON.stringify({
+        duration_s: duration,
+        expected_count: Number.isFinite(expected) ? expected : undefined,
+      }),
     });
-    document.getElementById("detectorResult").textContent = JSON.stringify(report, null, 2);
+    document.getElementById("detectorResult").textContent =
+      (report.separable === false
+        ? "WARNING: markers do not outscore the bare table (separable: "
+          + "false). No threshold can separate them -- improve contrast "
+          + "(IR filter, lighting, print) rather than retuning.\n\n"
+        : "")
+      + JSON.stringify(report, null, 2);
     refreshStatus();
   } catch (e) {
     document.getElementById("detectorResult").textContent = "Failed: " + e.message;

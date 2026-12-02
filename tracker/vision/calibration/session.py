@@ -137,13 +137,15 @@ class CalibrationSession:
         self.store.clear("playarea")
 
     # ---- stage 3: detector thresholds -------------------------------------
-    def calibrate_detector(self, rectified_frames, expected_ids=None):
+    def calibrate_detector(self, rectified_frames, expected_ids=None,
+                           expected_count=None):
         if self.codebook is None:
             raise RuntimeError("CalibrationSession needs a codebook to calibrate "
                               "detector thresholds -- pass one at construction")
         cal, report = calibrate_detector(rectified_frames, self.geom,
                                          self.playarea.px_per_mm, self.codebook,
-                                         expected_ids=expected_ids)
+                                         expected_ids=expected_ids,
+                                         expected_count=expected_count)
         self.detector = cal
         self.store.save("detector", cal.to_dict())
         return cal, report
@@ -225,6 +227,21 @@ class CalibrationSession:
             "detector": {"calibrated": bool(self.detector.measured),
                         "min_peak": self.detector.min_peak,
                         "min_margin": self.detector.min_margin},
+            # The marker size the detector is looking for, in millimetres.
+            #
+            # Surfaced because it is an assumption the tracker cannot
+            # check for itself and the operator cannot see: the geometry
+            # is fixed in code while the artwork generator takes a
+            # --base-mm, so markers printed or scaled to any other size
+            # would be hunted for at the wrong radius, and the only
+            # symptom is that everything decodes a bit worse. A number
+            # on screen can at least be compared with a ruler.
+            "marker": {
+                "printed_d_mm": self.geom.base_d_mm,
+                "det_ring_centreline_r_mm": self.geom.r_out
+                                            - self.geom.det_ring_mm / 2.0,
+                "n_chips": self.geom.n_chips,
+            },
         }
         if self.playarea is not None:
             out["playarea"] = {
