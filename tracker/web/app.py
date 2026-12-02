@@ -352,6 +352,12 @@ def _register_routes(app):
             cal = app.runtime.session.calibrate_playarea(
                 corners, float(data["width_mm"]), float(data["height_mm"]),
                 float(data["px_per_mm"]),
+                # The corners arrive in the camera's native pixels (the
+                # dashboard scales its clicks up to the size reported in
+                # preview_src), so the lens has to be applied at that
+                # same size rather than at whatever size it was
+                # calibrated from.
+                image_size=app.runtime.source_size("raw"),
                 flip_180=bool(data.get("flip_180", True)))
         except (KeyError, ValueError) as e:
             return jsonify({"error": f"missing or invalid field: {e}"}), 400

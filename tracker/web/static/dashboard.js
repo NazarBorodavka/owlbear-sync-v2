@@ -386,6 +386,20 @@ let chessboardFrames = [];
 
 document.getElementById("captureChessboardBtn").addEventListener("click", () => {
   if (!preview.src) return alert("Start the camera first");
+  // The lens is what turns the CAMERA's pixels straight, so it has to be
+  // measured on the camera's own image. The rectified view has already
+  // had the play-area homography applied to it, and calibrating from
+  // that measures the distortion of an image that no longer exists
+  // anywhere in the pipeline -- the result is not a worse calibration,
+  // it is a meaningless one. Nothing stopped this before, and the
+  // capture button silently used whichever view happened to be on
+  // screen.
+  if (previewView !== "raw") {
+    return alert("Switch to the Full camera view before capturing "
+      + "checkerboards.\n\nThe rectified view is already warped to the "
+      + "play area, so a lens calibration measured from it would be "
+      + "meaningless.");
+  }
   const c = document.createElement("canvas");
   c.width = preview.naturalWidth;
   c.height = preview.naturalHeight;

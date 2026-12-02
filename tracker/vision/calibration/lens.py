@@ -35,6 +35,11 @@ class LensCalibration:
         self._new_matrix = None
         self._map1 = None
         self._map2 = None
+        # The resolution the cached maps were built for, which is NOT
+        # necessarily image_size -- see _matrix_for. Kept separate
+        # because image_size records where the numbers came from and
+        # must survive being applied at another size.
+        self._map_size = None
 
     @classmethod
     def identity(cls, image_size):
@@ -55,34 +60,83 @@ class LensCalibration:
         return {"camera_matrix": self.camera_matrix, "dist_coeffs": self.dist_coeffs,
                 "image_size": list(self.image_size), "rms_error": self.rms_error}
 
+    def _matrix_for(self, image_size):
+        """The camera matrix expressed for a given resolution.
+
+        A camera matrix is in PIXELS, so it only describes the
+        resolution it was measured at: fx, fy, cx and cy all scale
+        linearly with image size. The distortion coefficients do not --
+        they act on normalised coordinates (x/fx, y/fy), so the scaling
+        cancels and they carry over unchanged.
+
+        This exists because the two resolutions are genuinely different
+        here and nothing was reconciling them. The dashboard captures
+        checkerboards from the 960px-wide preview, while the tracker
+        rectifies the 3840x2160 frames the camera actually delivers. A
+        960-wide matrix used on a 4K frame puts the principal point an
+        eighth of the way across the image and the focal length four
+        times too short, which maps almost the whole output off the edge
+        of the source: the rectified view goes black except for one
+        corner, and clearing the lens calibration "fixes" it. That is
+        exactly the fault this method removes.
+        """
+        w, h = int(image_size[0]), int(image_size[1])
+        cw, ch = self.image_size
+        if (w, h) == (int(cw), int(ch)):
+            return self.camera_matrix
+        sx, sy = w / float(cw), h / float(ch)
+        K = self.camera_matrix.copy()
+        K[0, 0] *= sx          # fx
+        K[0, 2] *= sx          # cx
+        K[1, 1] *= sy          # fy
+        K[1, 2] *= sy          # cy
+        return K
+
     def _ensure_maps(self, image_size):
-        if self._map1 is not None and image_size == self.image_size:
+        size = (int(image_size[0]), int(image_size[1]))
+        if self._map1 is not None and self._map_size == size:
             return
         if not CV2_AVAILABLE:
             raise RuntimeError("cv2 is required to apply lens calibration")
-        w, h = image_size
+        K = self._matrix_for(size)
         new_K, _ = cv2.getOptimalNewCameraMatrix(
-            self.camera_matrix, self.dist_coeffs, (w, h), alpha=0.0)
+            K, self.dist_coeffs, size, alpha=0.0)
         self._new_matrix = new_K
         self._map1, self._map2 = cv2.initUndistortRectifyMap(
-            self.camera_matrix, self.dist_coeffs, None, new_K, (w, h), cv2.CV_32FC1)
-        self.image_size = (w, h)
+            K, self.dist_coeffs, None, new_K, size, cv2.CV_32FC1)
+        # image_size is deliberately NOT touched. It used to be
+        # overwritten here, which destroyed the only record of the
+        # resolution the calibration was computed at -- so after one
+        # frame had been rectified there was no longer any way to
+        # rescale correctly, and undistort_points silently started
+        # working in whatever size was last rendered.
+        self._map_size = size
 
     def undistort_image(self, img):
         h, w = img.shape[:2]
         self._ensure_maps((w, h))
         return cv2.remap(img, self._map1, self._map2, cv2.INTER_LINEAR)
 
-    def undistort_points(self, points_xy):
+    def undistort_points(self, points_xy, image_size=None):
         """points_xy: (N, 2) pixel coordinates in the ORIGINAL (distorted)
         image. Returns their position in the undistorted image this
         calibration produces -- used to carry UI clicks (e.g. play-area
-        corners) from the raw feed into rectified space."""
+        corners) from the raw feed into rectified space.
+
+        image_size is the resolution those coordinates are expressed in,
+        which is the FRAME size, not necessarily the size the
+        calibration was computed at. The dashboard scales clicks to the
+        camera's native size before sending them, so that is what this
+        has to be told; defaulting to the calibration's own size is only
+        right when the two happen to match.
+        """
         if not CV2_AVAILABLE:
             raise RuntimeError("cv2 is required to apply lens calibration")
-        self._ensure_maps(self.image_size)
+        size = tuple(image_size) if image_size is not None else self.image_size
+        self._ensure_maps(size)
+        K = self._matrix_for(size)
         pts = np.asarray(points_xy, dtype=np.float64).reshape(-1, 1, 2)
-        und = cv2.undistortPoints(pts, self.camera_matrix, self.dist_coeffs,
+        und = cv2.undistortPoints(pts, K, self.dist_coeffs,
                                   P=self._new_matrix)
         return und.reshape(-1, 2)
 

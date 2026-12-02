@@ -94,7 +94,13 @@ class CalibrationSession:
         """
         pts = np.asarray(corners_px, dtype=np.float64)
         if not already_undistorted and self.lens is not None:
-            pts = self.lens.undistort_points(pts)
+            # image_size is the resolution corners_px is expressed in --
+            # the camera's native frame size, since that is what the
+            # dashboard scales clicks to. It was previously accepted and
+            # then ignored, so these points were undistorted with a
+            # matrix belonging to whatever resolution the lens happened
+            # to be calibrated at: correct only by coincidence.
+            pts = self.lens.undistort_points(pts, image_size=image_size)
         cal = PlayAreaCalibration(pts, width_mm, height_mm, px_per_mm,
                                   flip_180=flip_180)
         self.playarea = cal

@@ -247,6 +247,98 @@ def test_playarea_without_the_flag_is_read_as_flipped():
           "explicit False still wins")
 
 
+def test_lens_applies_at_a_resolution_it_was_not_calibrated_at():
+    """The dashboard captures checkerboards from the 960px-wide preview
+    while the tracker rectifies the camera's native 3840x2160 frames.
+    Those are different resolutions and a camera matrix is in pixels, so
+    it only describes the one it was measured at.
+
+    Used un-rescaled, a 960-wide matrix on a 4K frame puts the principal
+    point an eighth of the way across and the focal length four times too
+    short, mapping most of the output off the edge of the source: the
+    rectified view goes almost entirely black and clearing the lens
+    calibration appears to fix it. That was the live symptom.
+    """
+    from tracker.vision.calibration.lens import LensCalibration
+    cal_w, cal_h = 960, 540
+    frame_w, frame_h = 3840, 2160
+    K = np.array([[700.0, 0, cal_w / 2], [0, 700.0, cal_h / 2], [0, 0, 1.0]])
+    dist = np.array([-0.32, 0.12, 0.0, 0.0, -0.02])
+    cal = LensCalibration(K, dist, (cal_w, cal_h), rms_error=1.0)
+
+    cal._ensure_maps((frame_w, frame_h))
+    inside = ((cal._map1 >= 0) & (cal._map1 < frame_w) &
+              (cal._map2 >= 0) & (cal._map2 < frame_h))
+    frac = float(inside.mean())
+
+    # The un-rescaled matrix, i.e. exactly what used to happen.
+    bad_new_K, _ = cv2.getOptimalNewCameraMatrix(
+        K, dist, (frame_w, frame_h), alpha=0.0)
+    bx, by = cv2.initUndistortRectifyMap(
+        K, dist, None, bad_new_K, (frame_w, frame_h), cv2.CV_32FC1)
+    bad_frac = float(((bx >= 0) & (bx < frame_w) &
+                      (by >= 0) & (by < frame_h)).mean())
+
+    print(f"  rectified output sampling inside the source frame: "
+          f"{frac*100:.1f}% rescaled vs {bad_frac*100:.1f}% un-rescaled")
+    assert frac > 0.99, (
+        f"only {frac*100:.1f}% of the rectified frame comes from real "
+        f"pixels; the rest is border fill, which is the black screen")
+    # Guards the test itself: if this ever stops being a large
+    # difference, the fixture no longer reproduces the fault it exists
+    # to pin.
+    assert bad_frac < 0.75, (
+        "the un-rescaled matrix no longer loses a large part of the "
+        "frame, so this test is no longer exercising the regression")
+
+    # And the scaling is the documented linear one.
+    scaled = cal._matrix_for((frame_w, frame_h))
+    assert np.isclose(scaled[0, 0], K[0, 0] * 4)
+    assert np.isclose(scaled[0, 2], frame_w / 2)
+    assert np.isclose(scaled[1, 2], frame_h / 2)
+    # Distortion coefficients act on normalised coordinates, so they do
+    # NOT scale -- rescaling them too would be a different bug.
+    assert np.allclose(cal.dist_coeffs, dist)
+    print("  camera matrix scales linearly; distortion coefficients do not")
+
+
+def test_lens_keeps_the_resolution_it_was_calibrated_at():
+    """image_size used to be overwritten each time maps were built, which
+    destroyed the only record of where the numbers came from -- after one
+    frame there was no longer any way to rescale correctly."""
+    from tracker.vision.calibration.lens import LensCalibration
+    K = np.array([[700.0, 0, 480.0], [0, 700.0, 270.0], [0, 0, 1.0]])
+    cal = LensCalibration(K, np.array([-0.3, 0.1, 0, 0, 0]), (960, 540), 1.0)
+    cal._ensure_maps((3840, 2160))
+    cal._ensure_maps((1920, 1080))
+    assert cal.image_size == (960, 540), (
+        f"calibration resolution was clobbered to {cal.image_size}")
+    print(f"  image_size still {cal.image_size} after use at two other sizes")
+
+
+def test_undistort_points_follows_the_resolution_of_the_points():
+    """Play-area corners arrive in the camera's NATIVE pixels, because the
+    dashboard scales its clicks to the size the server reports. So they
+    must be undistorted with the matrix for that size, not the one the
+    lens happened to be calibrated at."""
+    from tracker.vision.calibration.lens import LensCalibration
+    cal_w, cal_h = 960, 540
+    frame_w, frame_h = 3840, 2160
+    K = np.array([[700.0, 0, cal_w / 2], [0, 700.0, cal_h / 2], [0, 0, 1.0]])
+    cal = LensCalibration(K, np.array([-0.3, 0.1, 0, 0, 0]),
+                          (cal_w, cal_h), 1.0)
+    # The exact centre of the frame is the one point distortion cannot
+    # move, whatever the coefficients, so it isolates the scaling.
+    centre = np.array([[frame_w / 2.0, frame_h / 2.0]])
+    out = cal.undistort_points(centre, image_size=(frame_w, frame_h))
+    err = float(np.hypot(*(out[0] - centre[0])))
+    print(f"  frame centre undistorts to ({out[0][0]:.1f}, {out[0][1]:.1f}), "
+          f"{err:.2f}px from itself")
+    assert err < 1.0, (
+        "the optical centre moved, so the points were undistorted in the "
+        "wrong resolution")
+
+
 if __name__ == "__main__":
     if not CV2_AVAILABLE:
         print("cv2 not available -- skipping calibration tests "
@@ -257,4 +349,7 @@ if __name__ == "__main__":
     test_detector_calibration_and_pipeline_build()
     test_playarea_flip_orients_the_metric_frame()
     test_playarea_without_the_flag_is_read_as_flipped()
+    test_lens_applies_at_a_resolution_it_was_not_calibrated_at()
+    test_lens_keeps_the_resolution_it_was_calibrated_at()
+    test_undistort_points_follows_the_resolution_of_the_points()
     print("\nall calibration tests passed")

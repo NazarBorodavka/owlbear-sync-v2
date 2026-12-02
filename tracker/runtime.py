@@ -481,6 +481,15 @@ class TrackerRuntime:
     # MJPEG frames, so an attached viewer never flickers.
     PREVIEW_IDLE_S = 3.0
 
+    def source_size(self, view="raw"):
+        """The native pixel size of a preview view, or None if no frame
+        has been seen yet. This is the resolution the dashboard scales
+        its clicks to, so it is also the resolution those clicks must be
+        undistorted in."""
+        with self._lock:
+            src = self._preview_src.get(view)
+        return (int(src[0]), int(src[1])) if src else None
+
     def _cache_preview_raw(self, gray):
         """Refresh ONLY the raw-camera preview. Used on the
         not-yet-calibrated path, where there is no rectified image and no
