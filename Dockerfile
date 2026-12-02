@@ -49,5 +49,15 @@ ENV BUILD_VERSION=$BUILD_VERSION
 ENV BUILD_BRANCH=$BUILD_BRANCH
 ENV BUILD_COMMIT=$BUILD_COMMIT
 
+# Stamp the commit into the extension's JS as well as the environment.
+#
+# /api/version describes the CONTAINER. extension/main.js is cached by
+# the browser, so an Owlbear tab that has not been reloaded can be
+# running JS from several deploys ago against a freshly updated server
+# -- which is indistinguishable from a fix that did nothing, and has
+# cost more than one round of debugging here. With the build stamped
+# into the file itself the panel can compare the two and say so.
+RUN sed -i "s/__BUILD_COMMIT__/${BUILD_COMMIT}/" ./extension/main.js
+
 EXPOSE 5000
 CMD ["python", "-m", "tracker.web.app"]

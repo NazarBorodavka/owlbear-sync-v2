@@ -559,6 +559,9 @@ async function streamLoop(myGen) {
 
 function startPolling() {
   stopPolling();
+  // Once per connect: enough to catch a stale tab, cheap enough to
+  // ignore.
+  readServerBuild().catch(() => {});
   streamLoop(++streamGen);
 }
 
@@ -617,7 +620,7 @@ async function onSample(data) {
       ? `Tracking (${latestPhysicalTokens.length} tokens, `
         + `${data.fps.toFixed(0)}fps camera`
         + (arrHz ? `, ${arrHz.toFixed(0)}/s here` : "")
-        + lagLabel() + motionLabel() + ")"
+        + lagLabel() + motionLabel() + buildLabel() + ")"
       : "Camera disconnected",
     data.connected ? "ready" : "warn");
   autoMatchByName();
@@ -2107,6 +2110,37 @@ function wireUi() {
 // deliberately runs. Shown separately because they have different cures
 // -- the first is the tracker's frame cost, the second is the price of
 // interpolating at all, and only the second is tunable here.
+// Which build of THIS FILE the browser is running, and which build the
+// tracker is serving.
+//
+// These are different questions and have been answered as if they were
+// one. /api/version describes the container; this file is cached by the
+// browser, so a tab that has not been reloaded can be running JS from
+// several deploys ago against a freshly updated server -- which looks
+// exactly like a fix that did nothing. BUILD_ID is replaced at image
+// build time; "dev" means it is being served straight from a checkout.
+const BUILD_ID = "__BUILD_COMMIT__";
+let serverBuild = null;
+
+async function readServerBuild() {
+  if (!trackerUrl) return;
+  try {
+    const r = await fetch(`${trackerUrl.replace(/\/$/, "")}/api/version`,
+                          { cache: "no-store" });
+    const v = await r.json();
+    serverBuild = (v.commit || "").slice(0, 7) || null;
+  } catch (e) { serverBuild = null; }
+}
+
+function buildLabel() {
+  const mine = BUILD_ID.startsWith("__") ? "dev" : BUILD_ID.slice(0, 7);
+  if (!serverBuild) return `, build ${mine}`;
+  return mine === serverBuild || mine === "dev"
+    ? `, build ${mine}`
+    // The case worth shouting about: the tab is running stale code.
+    : `, build ${mine} but server has ${serverBuild} -- RELOAD THIS TAB`;
+}
+
 function lagLabel() {
   const parts = [];
   if (serverAgeMs >= 1) parts.push(`${Math.round(serverAgeMs)}ms server`);
