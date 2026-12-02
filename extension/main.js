@@ -37,6 +37,16 @@ import OBR from "https://cdn.jsdelivr.net/npm/@owlbear-rodeo/sdk@3.1.0/+esm";
 // stable across scenes, the room outlives any scene, and resolution is
 // recomputed from whatever items exist rather than remembered.
 const ROOM_MAPPING_KEY = "com.physicaltokentracker/mappingByName";
+// The projector window's PIXEL SIZE, remembered for the room.
+//
+// Durable because it is a property of the installation, not of a
+// moment: the window only changes size when someone resizes it, while
+// the rect it shows changes on every pan. So the projector's panel has
+// to be open ONCE to measure this, not permanently -- after that the
+// host derives the rect from this size plus the view it shares with the
+// projector. The live advertisement is still preferred while that panel
+// happens to be open, because a rect needs no assumptions at all.
+const ROOM_PROJECTOR_PX_KEY = "com.physicaltokentracker/projectorViewportPx";
 // Read only, for a one-time migration off the old location.
 const LEGACY_SCENE_MAPPING_KEY = "com.physicaltokentracker/mapping";
 // Only used against a server too old to support /api/tokens?since= --
@@ -181,6 +191,8 @@ let positionAnchor = localStorage.getItem("positionAnchor") || "scene";
 let isProjectorClient = localStorage.getItem("isProjectorClient") === "1";
 // The rect most recently advertised by a projector client, if any.
 let reportedProjectorRect = null;
+// {w, h, at} measured on the projector client and kept for the room.
+let projectorViewportPx = null;
 let _lastPublishedRect = null;
 let _publishTimer = null;
 // Travel Mode: while true, positions are not pushed to the scene at all.
@@ -275,6 +287,7 @@ async function loadMapping() {
   try {
     const meta = await OBR.room.getMetadata();
     mappingByName = { ...(meta[ROOM_MAPPING_KEY] || {}) };
+    readProjectorPx(meta);
   } catch (e) {
     console.error("Failed to load token pairing from room metadata:", e);
     mappingByName = {};
@@ -459,6 +472,7 @@ OBR.onReady(async () => {
   // browser tab) changing it should be picked up here rather than only
   // on reload.
   OBR.room.onMetadataChange((meta) => {
+    readProjectorPx(meta);
     const incoming = meta[ROOM_MAPPING_KEY];
     if (incoming && typeof incoming === "object") {
       mappingByName = { ...incoming };
@@ -1290,13 +1304,24 @@ async function pushTick() {
     // A projector client is reporting, so there is nothing to re-derive:
     // its advertisement arrives on party changes and is already current.
     anchorCtx.rect = reportedProjectorRect;
+  } else if (anchorCtx.mode === "projector" && projectorViewportPx
+             && !syncViewActive) {
+    // Frozen view, known projector size: re-centre the stored rect on
+    // the projector's extent rather than this window's.
+    const d = projectorRectFromStoredPx(projectorRect);
+    if (d) anchorCtx.rect = d;
   } else if (anchorCtx.mode === "projector" && syncViewActive
       && !_rectRefreshInFlight
       && (now - _lastRectRefreshAt) >= RECT_REFRESH_MS) {
     _rectRefreshInFlight = true;
     _lastRectRefreshAt = now;
     visibleSceneRect()
-      .then((r) => { if (r) { anchorCtx.rect = r; projectorRect = r; } })
+      .then((r) => {
+        if (!r) return;
+        projectorRect = r;
+        // Convert to the projector's extent if its size is known.
+        anchorCtx.rect = projectorRectFromStoredPx(r) || r;
+      })
       .catch(() => {})
       .finally(() => { _rectRefreshInFlight = false; });
   }
@@ -1711,6 +1736,36 @@ const PROJECTOR_PUBLISH_MS = 200;
 // Below this, a change is not worth a write.
 const PROJECTOR_RECT_EPS = 0.5;
 
+function readProjectorPx(meta) {
+  const v = meta && meta[ROOM_PROJECTOR_PX_KEY];
+  const ok = v && v.w > 0 && v.h > 0;
+  const changed = ok
+    ? (!projectorViewportPx || projectorViewportPx.w !== v.w
+       || projectorViewportPx.h !== v.h)
+    : Boolean(projectorViewportPx);
+  projectorViewportPx = ok ? { w: v.w, h: v.h, at: v.at } : null;
+  if (changed) describeProjector();
+}
+
+// Remember a projector size the moment one is reported, so the panel
+// that measured it never has to be opened again.
+async function persistProjectorPx(px) {
+  if (!px || !(px.w > 0) || !(px.h > 0)) return;
+  if (projectorViewportPx
+      && projectorViewportPx.w === px.w && projectorViewportPx.h === px.h) {
+    return;                       // already stored; no write
+  }
+  projectorViewportPx = { w: px.w, h: px.h, at: Date.now() };
+  try {
+    await OBR.room.setMetadata({
+      [ROOM_PROJECTOR_PX_KEY]: projectorViewportPx,
+    });
+  } catch (e) {
+    console.error("Could not remember the projector size:", e);
+  }
+  describeProjector();
+}
+
 function rectsDiffer(a, b) {
   if (!a || !b) return true;
   return Math.abs(a.x - b.x) > PROJECTOR_RECT_EPS
@@ -1726,8 +1781,16 @@ async function publishProjectorRect() {
   if (!rect || !rectsDiffer(rect, _lastPublishedRect)) return;
   _lastPublishedRect = rect;
   try {
+    const size = viewportSizeCached();
     await OBR.player.setMetadata({
-      [PROJECTOR_CLIENT_KEY]: { rect, at: Date.now() },
+      [PROJECTOR_CLIENT_KEY]: {
+        rect,
+        // The durable half. A rect is only true for the current pan; the
+        // window size is what lets the host carry on once this panel is
+        // closed.
+        px: size ? { w: size.w, h: size.h } : null,
+        at: Date.now(),
+      },
     });
   } catch (e) {
     console.error("Could not advertise the projector view:", e);
@@ -1830,6 +1893,54 @@ function viewportSizeCached() {
 // a postMessage into the parent frame, and while the map is actively
 // being panned that frame is busy drawing -- so an extra serial hop
 // showed up directly as tokens lagging behind the map.
+// Screen pixels per scene unit, cached and refreshed OFF the hot path.
+//
+// Same treatment as the viewport size above and for the same reason:
+// deriving the projector's rect needs it on every tick, it only changes
+// when someone zooms, and an awaited round trip per tick into a parent
+// frame that is busy drawing is exactly what made following a moving
+// map choppy before.
+let _vpScale = null;
+let _vpScaleAt = 0;
+let _vpScaleInFlight = false;
+
+function viewportScaleCached() {
+  const stale = !_vpScale || (performance.now() - _vpScaleAt) >= VP_SIZE_TTL_MS;
+  if (stale && !_vpScaleInFlight) {
+    _vpScaleInFlight = true;
+    OBR.viewport.getScale()
+      .then((sc) => { if (sc > 0) { _vpScale = sc; _vpScaleAt = performance.now(); } })
+      .catch(() => {})
+      .finally(() => { _vpScaleInFlight = false; });
+  }
+  return _vpScale;
+}
+
+// This client's visible rect -> the projector's, using the remembered
+// window size.
+//
+// The two views share a CENTRE: that is not an assumption plucked out of
+// the air, it is what the fault this fixes proved. Tokens were exact
+// down the middle of the short side and wrong by equal and opposite
+// amounts at its two edges, which only happens if both clients are
+// centred on the same scene point and differ in how far they reach from
+// it. Corners-matching would have put the error at zero against one
+// edge instead.
+//
+// Still the second choice, behind a live advertisement, because that
+// needs no such reasoning.
+function projectorRectFromStoredPx(mine) {
+  const px = projectorViewportPx;
+  const scale = viewportScaleCached();
+  if (!px || !mine || !(scale > 0)) return null;
+  const w = px.w / scale, h = px.h / scale;
+  return {
+    x: mine.x + mine.w / 2 - w / 2,
+    y: mine.y + mine.h / 2 - h / 2,
+    w, h,
+  };
+}
+
 async function visibleSceneRect() {
   // Only the first call ever awaits the size; after that it is served
   // from cache and refreshed behind our back.
@@ -1857,7 +1968,12 @@ function readReportedProjectorRect(players) {
     if (!pl || pl.id === OBR.player.id) continue;
     const adv = pl.metadata && pl.metadata[PROJECTOR_CLIENT_KEY];
     const r = adv && adv.rect;
-    if (r && r.w > 0 && r.h > 0) { found = r; break; }
+    if (r && r.w > 0 && r.h > 0) {
+      found = r;
+      // Keep the size, not just this moment's rect.
+      if (adv.px) persistProjectorPx(adv.px).catch(() => {});
+      break;
+    }
   }
   const had = Boolean(reportedProjectorRect);
   reportedProjectorRect = found;
@@ -1871,9 +1987,17 @@ function readReportedProjectorRect(players) {
 // to this client's viewport is correct only when the two windows match,
 // which is why it is the fallback and not the rule.
 async function resolveProjectorRect() {
+  // 1. A projector client is reporting right now. Exact, and free of
+  //    any reasoning about how sync relates two viewports.
   if (reportedProjectorRect) return reportedProjectorRect;
-  if (syncViewActive) return await visibleSceneRect();
-  return projectorRect;
+  // 2. Its size is remembered from when it last did, so the panel that
+  //    measured it does not have to stay open.
+  const mine = syncViewActive ? await visibleSceneRect() : projectorRect;
+  const derived = projectorRectFromStoredPx(mine);
+  if (derived) return derived;
+  // 3. Nothing known about the projector: assume it matches this
+  //    window, which is right only when it does.
+  return mine;
 }
 
 async function captureProjectorRect(reason) {
@@ -2086,10 +2210,18 @@ function describeProjector(reason) {
   }
   if (reportedProjectorRect) {
     const r = reportedProjectorRect;
-    el.textContent = `Using the projector's OWN reported view: `
+    el.textContent = `Live from the projector: `
       + `${r.w.toFixed(0)}x${r.h.toFixed(0)} scene units at `
-      + `(${r.x.toFixed(0)}, ${r.y.toFixed(0)}). Exact -- it accounts for `
-      + `that window's size, which this one cannot see.`;
+      + `(${r.x.toFixed(0)}, ${r.y.toFixed(0)}). Its panel is open and `
+      + `reporting, which is the most exact source.`;
+    return;
+  }
+  if (projectorViewportPx) {
+    const px = projectorViewportPx;
+    const when = px.at ? new Date(px.at).toLocaleDateString() : "earlier";
+    el.textContent = `Projector window remembered as ${px.w}x${px.h}px `
+      + `(measured ${when}). Its panel does not need to be open. `
+      + `Re-measure if that window is ever resized.`;
     return;
   }
   if (syncViewActive) {
@@ -2162,6 +2294,19 @@ function wireUi() {
       } finally {
         syncBtn.disabled = false;
       }
+    });
+  }
+
+  const forgetPxBtn = document.getElementById("forgetProjectorPxBtn");
+  if (forgetPxBtn) {
+    forgetPxBtn.addEventListener("click", async () => {
+      projectorViewportPx = null;
+      try {
+        await OBR.room.setMetadata({ [ROOM_PROJECTOR_PX_KEY]: undefined });
+      } catch (e) {
+        console.error("Could not forget the projector size:", e);
+      }
+      describeProjector();
     });
   }
 

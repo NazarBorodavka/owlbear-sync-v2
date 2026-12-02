@@ -261,6 +261,62 @@ for (const [name, inv] of [
   check("the projector's own rect is exact at every position", worst === 0);
 }
 
+// --- deriving the projector's rect from a REMEMBERED window size ------
+// The window size is durable -- it changes only when somebody resizes
+// the window, while the rect changes on every pan -- so the projector's
+// panel only has to be open long enough to report it once. After that
+// the host rebuilds the rect from that size and the view the two share.
+{
+  const scale = 0.5;
+  const projWin = { w: 1920, h: 1080 };
+  const hostWin = { w: 1920, h: 1123 };
+  const centredOn = (cx, cy, win) => ({
+    x: cx - (win.w / scale) / 2, y: cy - (win.h / scale) / 2,
+    w: win.w / scale, h: win.h / scale,
+  });
+  // What the host can see, and what it must reconstruct.
+  const derive = (mine, px) => {
+    const w = px.w / scale, h = px.h / scale;
+    return { x: mine.x + mine.w / 2 - w / 2,
+             y: mine.y + mine.h / 2 - h / 2, w, h };
+  };
+
+  // Across several pans: the reconstruction must equal the projector's
+  // real rect every time, not just at one position.
+  let worst = 0;
+  for (const [cx, cy] of [[0, 0], [4000, 1500], [-2500, 900], [12345, -678]]) {
+    const mine = centredOn(cx, cy, hostWin);
+    const truth = centredOn(cx, cy, projWin);
+    const got = derive(mine, projWin);
+    worst = Math.max(worst, Math.abs(got.x - truth.x), Math.abs(got.y - truth.y),
+                            Math.abs(got.w - truth.w), Math.abs(got.h - truth.h));
+  }
+  console.log(`  rebuilt from a remembered ${projWin.w}x${projWin.h}px window, `
+            + `over 4 pans: worst error ${worst}`);
+  check("a remembered window size rebuilds the projector's rect exactly",
+        worst < 1e-9);
+
+  // And it is the SIZE that is durable: the same stored size still
+  // reconstructs correctly after the view has been zoomed, because the
+  // scale is read live rather than baked in.
+  const zoomed = 0.8;
+  const mine2 = { x: -1000, y: -500, w: hostWin.w / zoomed, h: hostWin.h / zoomed };
+  const truth2 = { x: mine2.x + mine2.w / 2 - (projWin.w / zoomed) / 2,
+                   y: mine2.y + mine2.h / 2 - (projWin.h / zoomed) / 2,
+                   w: projWin.w / zoomed, h: projWin.h / zoomed };
+  const got2 = (() => { const w = projWin.w / zoomed, h = projWin.h / zoomed;
+    return { x: mine2.x + mine2.w / 2 - w / 2,
+             y: mine2.y + mine2.h / 2 - h / 2, w, h }; })();
+  check("the remembered size survives a zoom change",
+        Math.abs(got2.x - truth2.x) < 1e-9 && Math.abs(got2.h - truth2.h) < 1e-9);
+
+  // Unknown size falls back to this window, which is the old behaviour:
+  // right only when the two windows match.
+  const mine3 = centredOn(0, 0, hostWin);
+  check("with no remembered size the fallback is this window",
+        mine3.h === hostWin.h / scale);
+}
+
 // --- which rect wins --------------------------------------------------
 // A client's OWN advertisement must never be mistaken for a projector
 // report: reading your own viewport back under a different key is

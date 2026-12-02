@@ -127,6 +127,7 @@
     </label>
     <button id="syncProjectorBtn">Sync projector to this view</button>
     <button id="alignToProjectorBtn">Take this view back to the projector</button>
+    <button id="forgetProjectorPxBtn" class="ghost">Forget projector size (re-measure)</button>
     <p id="projectorStatus" class="hint"></p>
     <details class="what">
       <summary>What this is</summary>
@@ -161,10 +162,24 @@
       step.</p>
       <p><b>This screen IS the projector</b> &mdash; tick it on the
       machine driving the projector, and leave it off everywhere else.
-      That client then reports the rectangle it is actually showing, and
-      the client doing the moving uses that instead of guessing from its
-      own window. It does not move tokens itself, so it will not fight
-      the one that does.</p>
+      That client then reports both the rectangle it is showing and its
+      own window size, and stops moving tokens so it cannot fight the
+      client that does.</p>
+      <p><b>You only need to do that once.</b> The window size is
+      remembered for the room the first time it is reported, and the
+      window only changes size if somebody resizes it &mdash; whereas the
+      rectangle changes on every pan. So open the panel on the projector,
+      tick the box, let this panel show the size, and close it again.
+      After that the moving client works out the projector's view from
+      the remembered size and the view the two of them share.</p>
+      <p>While that panel does happen to be open, its live report is
+      used in preference, because a rectangle straight from the projector
+      needs no working-out at all.</p>
+      <p><b>Forget projector size</b> &mdash; drops the remembered value,
+      for when the projector window has been resized and the stored one
+      is stale. Nothing can detect that automatically: with its panel
+      closed, the projector is indistinguishable from any other
+      client.</p>
       <p class="caution">Without it, sync view copies position and zoom
       between clients but <i>not window size</i>, and nothing in Owlbear
       lets one client read another's window. So a panel on a different
