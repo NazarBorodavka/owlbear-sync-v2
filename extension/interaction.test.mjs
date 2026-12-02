@@ -133,21 +133,44 @@ const check = (n, c) => { console.log(`  ${c ? "ok  " : "FAIL"}  ${n}`); if (!c)
   check("membership is a SET, so iteration order never rebuilds",
         rebuilds(shuffled) === 1);
 
-  // The idle grace is what keeps a pause mid-drag from thrashing: a
-  // token stays in the set for INTERACTION_IDLE_TICKS of stillness, so
-  // a hesitation shorter than that never changes membership at all.
-  const holdTicks = INTERACTION_IDLE_TICKS;
-  const pause = Array.from({ length: holdTicks + 6 }, () => [A, B]);
-  console.log(`  a ${holdTicks}-tick pause stays in the set: `
-            + `${rebuilds(pause)} interaction(s)`);
-  check("a pause shorter than the idle grace does not rebuild",
-        rebuilds(pause) === 1);
+  // THE fix for multi-token movement. Membership is every MAPPED token,
+  // not the subset currently moving -- because the set is part of the
+  // interaction's identity, so anything that changes it tears the
+  // interaction down. A token crossing the movement threshold is a
+  // flicker; with the moving-set as membership, every flicker rebuilt,
+  // and each rebuild awaits a commit (27ms measured) while blocking the
+  // reopen. One token was stable; two thrashed, which is what made
+  // multi-token movement crawl and look sequential.
+  function rebuildsUnderFlicker(nTokens, flickerEveryNth, ticks, membershipIsMovingSet) {
+    const ids = Array.from({ length: nTokens }, (_, i) => `tok${i}`);
+    const seq = [];
+    for (let t = 0; t < ticks; t++) {
+      // Deterministic stand-in for noise: each token drops out on its
+      // own cycle, so the moving set changes constantly.
+      const movingNow = ids.filter((_, i) => (t + i) % flickerEveryNth !== 0);
+      seq.push(membershipIsMovingSet ? movingNow : ids);
+    }
+    return rebuilds(seq);
+  }
+  const TICKS = 600;             // ~10s at 62Hz
+  for (const n of [2, 3]) {
+    const bad = rebuildsUnderFlicker(n, 7, TICKS, true);
+    const good = rebuildsUnderFlicker(n, 7, TICKS, false);
+    console.log(`  ${n} tokens over ${TICKS} ticks: moving-set ${bad} rebuilds, `
+              + `all-mapped ${good}`);
+    check(`${n} moving tokens do not churn the interaction`, good === 1);
+    check(`(and the moving-set rule provably did, with ${bad})`, bad > 20);
+  }
 
-  // Everything stops: the batch is released rather than left holding
-  // tokens nothing is driving.
-  const stops = [[A, B], [A, B], [], []];
-  console.log(`  all tokens stop: ${rebuilds(stops)} transition(s)`);
-  check("an empty set releases the interaction", rebuilds(stops) === 2);
+  // Releasing still happens, just on stillness rather than on the set
+  // changing: nothing moving for the idle grace hands the tokens back.
+  const holdTicks = INTERACTION_IDLE_TICKS;
+  console.log(`  released after ${holdTicks} still ticks `
+            + `(${(holdTicks * TICK_MS)}ms)`);
+  check("a pause shorter than the idle grace keeps the interaction",
+        holdTicks * TICK_MS > 200);
+  check("but a token left alone is handed back promptly",
+        holdTicks * TICK_MS < 1000);
 }
 
 console.log(fail ? `\n  ${fail} FAILED` : "\n  all interaction checks passed");

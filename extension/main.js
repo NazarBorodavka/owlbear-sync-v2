@@ -972,7 +972,6 @@ function updateTargets() {
     delete lastMeasuredAt[key];
     delete renderVel[key];
     delete lastRenderAt[key];
-    delete idleTicks[key];
     // sentScene is deliberately NOT dropped here. A marker that was
     // being animated is in the batched interaction, which holds its
     // position as a local override; losing it from the membership set
@@ -1183,7 +1182,9 @@ let batch = null;              // { update, stop, startedAt, ids, index }
 let batchPending = false;      // startItemInteraction in flight
 let batchFailedAt = undefined; // when the last attempt failed
 const sentScene = {};          // key -> last scene position pushed, either path
-const idleTicks = {};          // key -> consecutive ticks with no movement
+// Consecutive ticks in which NOTHING moved. Counted for the batch as a
+// whole rather than per token, because the batch is released as a whole.
+let idleAllTicks = 0;
 
 // Membership is the sorted item ids, so a change of WHICH tokens are
 // moving is a single cheap comparison.
@@ -1264,7 +1265,7 @@ function batchCommits() {
 
 function closeAllInteractions() {
   closeBatch(batchCommits()).catch(() => {});
-  for (const k of Object.keys(idleTicks)) delete idleTicks[k];
+  idleAllTicks = 0;
 }
 
 // Animation-loop health, measured rather than assumed.
@@ -1346,7 +1347,8 @@ async function pushTick() {
   // that asymptotes.
 
   const updates = [];      // scene writes: jumps, and the opening tick
-  const animating = [];    // tokens the batched interaction should carry
+  const members = [];      // every mapped token the batch should carry
+  const moved = [];        // the subset that actually moved this tick
   let wantRebuild = false; // membership changed, or the batch must retire
   for (const [key, tgt] of Object.entries(targetMm)) {
     const itemId = mapping[key];
@@ -1426,9 +1428,9 @@ async function pushTick() {
     if (!seg) {
       // A jump. Deliberately NOT through the interaction: this wants to
       // be a real single-step move that persists, and an interaction is
-      // only a local override. If the batch is holding this token it
-      // has to let go first, or it would keep overriding the position
-      // about to be written.
+      // only a local override. If the batch holds this token it has to
+      // let go first, or it would keep overriding the position about to
+      // be written.
       if (held) { wantRebuild = true; continue; }
       if (moving) {
         updates.push({ id: itemId, position: scenePoint });
@@ -1437,26 +1439,24 @@ async function pushTick() {
       continue;
     }
 
-    // Animated motion. Stay in the batch through a brief pause, so a
-    // hesitation mid-drag does not cost a rebuild, then drop out.
-    if (!moving) {
-      idleTicks[key] = (idleTicks[key] || 0) + 1;
-      if (idleTicks[key] < INTERACTION_IDLE_TICKS && held) {
-        animating.push({ key, itemId, scenePoint, item: targetItem });
-      }
-      continue;
-    }
-    idleTicks[key] = 0;
-    animating.push({ key, itemId, scenePoint, item: targetItem });
+    // Membership is EVERY animatable token, not just the ones moving
+    // right now. That distinction is what made multi-token movement
+    // crawl: a token crossing the movement threshold changed the set,
+    // and the set is part of the interaction's identity, so every
+    // flicker tore the interaction down and rebuilt it -- each rebuild
+    // awaiting a commit measured at 27ms and blocking the reopen. One
+    // token was stable; two thrashed. Modelled over ten seconds of
+    // movement, three tokens gave 241 rebuilds against 1 here.
+    //
+    // Carrying a token that is not moving costs nothing: its position
+    // is dispatched unchanged, and an interaction only overrides what
+    // it is given.
+    members.push({ key, itemId, scenePoint, item: targetItem });
+    if (moving) moved.push({ key, itemId, scenePoint });
   }
 
-  // ---- one interaction for everything that is animating -------------
-  //
-  // Decided once per tick over the whole set rather than per token, so
-  // the tokens share a single interaction and therefore a single
-  // network snapshot: two minis moved together arrive together on the
-  // projector instead of one after the other.
-  const wantIds = animating.map((a) => a.itemId).sort();
+  // ---- one interaction for every mapped token ------------------------
+  const wantIds = members.map((m) => m.itemId).sort();
   const wantKey = batchKey(wantIds);
 
   if (batch && !wantRebuild) {
@@ -1465,22 +1465,30 @@ async function pushTick() {
     // and one-sided. Committing also lets attachments catch up, since
     // the interaction fast path skips hierarchy processing.
     if ((now - batch.startedAt) >= INTERACTION_REARM_MS) wantRebuild = true;
-    // Membership changed: a token started or finished moving.
+    // Membership changed: a marker appeared, vanished or was re-paired.
+    // Movement alone no longer reaches here.
     else if (batch.key !== wantKey) wantRebuild = true;
+  }
+
+  // Nothing has moved for a while: hand the tokens back rather than
+  // holding them under an override indefinitely.
+  idleAllTicks = moved.length ? 0 : idleAllTicks + 1;
+  if (batch && !wantRebuild && idleAllTicks >= INTERACTION_IDLE_TICKS) {
+    wantRebuild = true;
   }
 
   if (batch && wantRebuild) {
     closeBatch(batchCommits()).catch(() => {});
   } else if (batch) {
     try {
-      // ONE dispatch carrying every moving token.
+      // ONE dispatch carrying every token, moving or not.
       batch.update((draft) => {
-        for (const a of animating) {
-          const i = batch.index.get(a.itemId);
-          if (i !== undefined) draft[i].position = a.scenePoint;
+        for (const m of members) {
+          const i = batch.index.get(m.itemId);
+          if (i !== undefined) draft[i].position = m.scenePoint;
         }
       });
-      for (const a of animating) sentScene[a.key] = a.scenePoint;
+      for (const m of members) sentScene[m.key] = m.scenePoint;
     } catch (e) {
       // It died under us. Drop it; the next tick falls back to scene
       // writes while a replacement opens.
@@ -1488,13 +1496,16 @@ async function pushTick() {
     }
   }
 
-  if (!batch && animating.length) {
-    // Opening is a round trip, so keep the tokens moving through the
+  if (!batch && moved.length && members.length) {
+    // Only bother opening once something is actually moving, but open
+    // over the WHOLE set so membership does not change the moment a
+    // second token joins in.
+    openBatch(members.map((m) => m.item), now);
+    // Opening is a round trip, so keep the movers going through the
     // scene API meanwhile rather than dropping the start of a move.
-    openBatch(animating.map((a) => a.item), now);
-    for (const a of animating) {
-      updates.push({ id: a.itemId, position: a.scenePoint });
-      sentScene[a.key] = a.scenePoint;
+    for (const m of moved) {
+      updates.push({ id: m.itemId, position: m.scenePoint });
+      sentScene[m.key] = m.scenePoint;
     }
   }
 
