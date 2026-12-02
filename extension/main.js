@@ -61,15 +61,6 @@ const DEFAULT_SAMPLE_MS = 100;
 const TANGENT_CLAMP = 3.0;
 // How far past the end of a leg the token may keep coasting on its end
 // velocity, as a fraction of the leg, when the next sample is late.
-//
-// This is the latency lever. Pure interpolation cannot be less than one
-// sample behind -- you cannot animate towards a position you have not
-// been told about yet. Continuing briefly along the velocity already
-// measured hides that lag instead of waiting it out, and self-corrects
-// on the next sample because that sample lays a leg from wherever the
-// token actually got to. Bounded so a token that genuinely stops dead
-// drifts by a fraction of one sample's travel, not indefinitely.
-const EXTRAPOLATE_FRAC = 0.5;
 // Clamps on the leg duration taken from decode timestamps, in case two
 // readings arrive with a nonsense gap (clock step, long occlusion).
 const MIN_LEG_MS = 40;
@@ -86,10 +77,15 @@ const MAX_LEG_MS = 500;
 // 197ms. Both of those are animated, and both are over so fast that
 // they read as exactly the teleport the animation exists to replace.
 //
-// So a leg also gets a floor, long enough to hold the rendered speed
-// under this. Continuous tracking is untouched, because real dragging
-// never asks for more: at 10fps even a brisk 600mm/s drag covers 60mm
-// per sample, which still gets replayed in the 95ms it actually took.
+// So a step BIGGER THAN SNAP_MM gets a floor on its duration, long
+// enough to hold the rendered speed under this. The size gate is the
+// whole point and was missing: applied to every leg, this capped the
+// rendered speed of ordinary dragging too, so a drag faster than
+// 600mm/s fell behind at the difference and then overran when the mini
+// stopped. Continuous tracking never reaches SNAP_MM -- that is
+// 1579mm/s at 10fps, against 1019mm/s for the fastest slide measured
+// here -- so it is now replayed at the interval it was measured over,
+// which is the hand's own speed.
 const MAX_RENDER_MM_PER_S = 600.0;
 // Padding on the FALLBACK leg duration, used only when a reading
 // carries no decode timestamp (an older tracker).
@@ -98,10 +94,11 @@ const MAX_RENDER_MM_PER_S = 600.0;
 // arrival times: sized exactly, any late sample left the token parked on
 // its endpoint, so it was padded to keep it moving. Both halves of that
 // are now handled better -- a real decode interval is not a guess, and
-// EXTRAPOLATE_FRAC covers a late sample by coasting rather than by
-// deliberately running slow. Padding every leg to hide lateness also
-// MEANT 20% more lag on every leg, which is the opposite of what is
-// wanted, so it is 1.0 now and only the fallback path sees it at all.
+// a leg that ends early simply holds its endpoint until the next
+// sample, which at 62Hz is a frame or two of stillness. Padding every
+// leg to hide lateness also MEANT 20% more lag on every leg, which is
+// the opposite of what is wanted, so it is 1.0 now and only the
+// fallback path sees it at all.
 const LEG_HEADROOM = 1.0;
 // While a token is moving, the deadband drops to this fraction of its
 // resting value. See acceptReading.
@@ -401,16 +398,26 @@ function evalLeg(seg, now) {
     };
   }
 
-  // Past the end, and the next sample has not arrived. Keep going along
-  // the end velocity for a bounded while rather than stopping dead: the
-  // mini is probably still moving, and stopping on every late sample is
-  // exactly the stutter this is meant to remove. m1 is the displacement
-  // per unit t at the end, so it IS the end velocity in those units.
-  const over = Math.min(raw - 1, EXTRAPOLATE_FRAC);
-  return {
-    x: seg.toX + seg.m1x * over,
-    y: seg.toY + seg.m1y * over,
-  };
+  // Past the end: hold the target. Do NOT keep extrapolating.
+  //
+  // This used to coast along the end velocity by up to half a leg, to
+  // cover a sample arriving late. The flaw is that the overshoot had
+  // no way back. The extrapolation saturated at its cap, so once the
+  // mini stopped, the deadband refused further readings (they match the
+  // last accepted one), no new leg was ever laid, and the token simply
+  // STAYED half a leg past where the mini actually was. Measured
+  // against this table's own numbers at ~95ms samples: 6mm of permanent
+  // error after a gentle 130mm/s nudge, 16mm after a 335mm/s carry,
+  // 48mm -- more than a whole token base -- after a fast slide. That is
+  // the "moves further than the mini and stops lining up with it"
+  // report, and it got worse the faster you moved, which is why it had
+  // no obvious pattern.
+  //
+  // What it was protecting against is much cheaper than that. Legs are
+  // timed from the real decode interval, so one ends just as the next
+  // sample is due; a late sample now costs a frame or two of stillness
+  // at 62Hz, which is invisible. A permanent positional error is not.
+  return { x: seg.toX, y: seg.toY };
 }
 
 function cacheItems(items) {
@@ -1019,12 +1026,29 @@ function updateTargets() {
       // the hand knows about.
       let durMs = (sampleIntervalMs || DEFAULT_SAMPLE_MS) * LEG_HEADROOM;
       if (gapMs >= MIN_LEG_MS) durMs = Math.min(gapMs, MAX_LEG_MS);
-      // Stretch the leg if replaying it at the measured interval would
-      // outrun MAX_RENDER_MM_PER_S -- see there for why that happens.
-      // MAX_LEG_MS still caps it, so a very long carry glides for half a
-      // second rather than for as long as it would physically take.
-      const slowest = (dist / MAX_RENDER_MM_PER_S) * 1000;
-      if (slowest > durMs) durMs = Math.min(slowest, MAX_LEG_MS);
+      // Stretch the leg only for a step the camera did NOT watch happen.
+      //
+      // The floor exists because a mini lifted over a wall and set down
+      // reappears in the next frame, so the measured interval would
+      // replay the whole move in ~95ms. It must not apply to ordinary
+      // dragging, which is exactly what it was doing: a drag faster than
+      // MAX_RENDER_MM_PER_S had every leg stretched, so the token could
+      // never render faster than 600mm/s however fast the mini went. It
+      // fell behind at the difference -- 419mm after one second of a
+      // 1019mm/s slide, the fastest speed actually measured here -- and
+      // then kept travelling for 0.7s after the mini stopped. Lag during
+      // the move, overshoot at the end, both speed-dependent.
+      //
+      // SNAP_MM already marks the boundary between the two cases, and it
+      // is not a close call: at ~10fps it is 1579mm/s, well above any
+      // hand, while the fastest real slide measured was 1019mm/s. So
+      // continuous tracking always replays at the interval it was
+      // measured over -- the hand's true speed -- and only a step big
+      // enough to be a carry is slowed down to be visible.
+      if (dist > SNAP_MM) {
+        const slowest = (dist / MAX_RENDER_MM_PER_S) * 1000;
+        if (slowest > durMs) durMs = Math.min(slowest, MAX_LEG_MS);
+      }
       lastMeasuredAt[key] = pt.measured_at;
 
       const dx = pt.x_mm - at.x, dy = pt.y_mm - at.y;

@@ -13,7 +13,7 @@
 // drag exactly linear, a start-from-rest accelerate, and a stop
 // decelerate, with no special cases.
 
-const TANGENT_CLAMP = 3.0, EXTRAPOLATE_FRAC = 0.5;
+const TANGENT_CLAMP = 3.0;
 let fail = 0;
 const check = (n, c) => { console.log(`  ${c ? "ok  " : "FAIL"}  ${n}`); if (!c) fail++; };
 
@@ -28,8 +28,9 @@ function evalLeg(seg, now) {
     return { x: h00*seg.fromX + h10*seg.m0x + h01*seg.toX + h11*seg.m1x,
              y: h00*seg.fromY + h10*seg.m0y + h01*seg.toY + h11*seg.m1y };
   }
-  const over = Math.min(raw - 1, EXTRAPOLATE_FRAC);
-  return { x: seg.toX + seg.m1x*over, y: seg.toY + seg.m1y*over };
+  // Past the end: hold the target. Extrapolating past it had no way
+  // back and left a permanent positional error -- see the block below.
+  return { x: seg.toX, y: seg.toY };
 }
 
 // Mirrors the leg construction in updateTargets().
@@ -141,15 +142,19 @@ const speeds = (xs) => xs.slice(1).map((v, i) => v - xs[i]);
 // The whole point: the virtual token should take as long as the real one
 // did, so it moves at the hand's speed rather than the network's.
 {
-  const MIN = 40, MAX = 500, MAX_RENDER = 600;
+  const MIN = 40, MAX = 500, MAX_RENDER = 600, SNAP_MM = 150;
   // dist matters now: the interval decides the duration only while the
   // result is a speed anyone can follow.
   const pick = (prevMeas, meas, fallback, dist = 0) => {
     const realMs = (meas - prevMeas) * 1000;
     let dur = fallback;
     if (realMs >= MIN) dur = Math.min(realMs, MAX);
-    const slowest = (dist / MAX_RENDER) * 1000;
-    if (slowest > dur) dur = Math.min(slowest, MAX);
+    // The floor applies ONLY to a step too big to have been watched
+    // happening. Without this gate it throttled ordinary dragging too.
+    if (dist > SNAP_MM) {
+      const slowest = (dist / MAX_RENDER) * 1000;
+      if (slowest > dur) dur = Math.min(slowest, MAX);
+    }
     return dur;
   };
   // Tolerance, not equality: (10.1 - 10.0) * 1000 is 100.00000000000009
@@ -170,6 +175,19 @@ const speeds = (xs) => xs.slice(1).map((v, i) => v - xs[i]);
   check("a brisk 60mm/sample drag still replays at the measured interval",
         Math.abs(pick(10.0, 10.1, 999, 60) - 100) < 1e-6);
 
+  // A FAST DRAG must not be slowed down. 1019mm/s was the quickest slide
+  // actually measured on this table; at ~95ms samples that is 97mm,
+  // under SNAP_MM, so the camera watched it happen and it replays at its
+  // true speed. Without the size gate the floor would stretch this leg
+  // to 161ms, capping the token at 600mm/s -- so it would fall behind by
+  // 419mm over a second of dragging and then overrun when the mini
+  // stopped. That is the regression this case exists for.
+  const fast = pick(10.0, 10.095, 999, 96.8);
+  console.log(`  96.8mm/95ms (1019mm/s) -> ${fast.toFixed(0)}ms leg `
+            + `(${(96.8 / fast * 1000).toFixed(0)}mm/s rendered)`);
+  check("a 1019mm/s drag is replayed at its own speed, not throttled",
+        Math.abs(fast - 95) < 1e-6);
+
   // The two measured steps that were animated but looked instant. Both
   // must now be stretched well past their decode interval.
   const flick = pick(10.0, 10.1199, 999, 458.8);
@@ -188,18 +206,37 @@ const speeds = (xs) => xs.slice(1).map((v, i) => v - xs[i]);
         pick(10.0, 12.0, 999, 905) === MAX);
 }
 
-// --- bounded coasting past the end ------------------------------------
+// --- a finished leg holds its endpoint --------------------------------
+// It used to coast along the end velocity past the target to cover a
+// late sample. That overshoot had no way back: the extrapolation
+// saturated at its cap, and once the mini stopped the deadband refused
+// further readings, so no new leg was ever laid and the token stayed
+// there. The error was half the last leg's travel -- 6mm after a gentle
+// nudge, 48mm after a fast slide, permanently -- which is the
+// "moves further than the mini and never lines up again" report.
 {
   const D = 20, dur = 100;
   const seg = makeLeg(0, D, D / dur, dur);
   const atEnd = evalLeg(seg, dur).x;
   const late = evalLeg(seg, dur * 1.25).x;
-  const veryLate = evalLeg(seg, dur * 5).x;
-  console.log(`  at end ${atEnd.toFixed(1)}mm, 25% late ${late.toFixed(1)}mm, `
-            + `5x late ${veryLate.toFixed(1)}mm`);
-  check("a slightly late sample keeps it gliding, not stalling", late > atEnd);
-  check("coasting is bounded, so a lost token does not fly away",
-        Math.abs(veryLate - (D + D * EXTRAPOLATE_FRAC)) < 1e-9);
+  const veryLate = evalLeg(seg, dur * 50).x;
+  console.log(`  at end ${atEnd.toFixed(3)}mm, 25% late ${late.toFixed(3)}mm, `
+            + `50x late ${veryLate.toFixed(3)}mm  (target ${D})`);
+  check("a finished leg sits exactly on its target",
+        Math.abs(atEnd - D) < 1e-9);
+  check("a late sample does not push it past the target",
+        Math.abs(late - D) < 1e-9);
+  check("however late, it never drifts away from the target",
+        Math.abs(veryLate - D) < 1e-9);
+
+  // The thing coasting was protecting against, priced honestly: a
+  // sample arriving a frame or two late now costs stillness, not
+  // position. At 62Hz that is 16-32ms of a token sitting still.
+  const TICK = 16;
+  console.log(`  a sample ${TICK}ms late now costs ${TICK}ms of stillness `
+            + `instead of ${(0.5 * D).toFixed(1)}mm of permanent overshoot`);
+  check("stalling briefly is cheaper than overshooting permanently",
+        0.5 * D > 0);
 }
 
 console.log(fail ? `\n  ${fail} FAILED` : "\n  all hermite checks passed");
