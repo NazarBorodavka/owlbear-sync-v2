@@ -38,6 +38,14 @@
       exposure, the camera's own buffering and Owlbear's propagation to
       the projector are <i>not</i> included, because the browser cannot
       see them.</p>
+      <p><b>motion</b> is a different thing from either: not delay but
+      resolution &mdash; how many times a second this panel actually
+      redraws a moving token, and how many of those redraws fall inside
+      one camera sample. Four or five steps per sample reads as gliding;
+      one or two reads as the token jumping straight to each new reading
+      no matter how well the motion is timed. <b>write</b> is what one
+      scene update costs; if it approaches 30ms the loop cannot run any
+      faster and the limit is Owlbear's write path, not this panel.</p>
       <p>It shows two rates: the <b>camera</b> frame rate the tracker
       reports, and the rate samples are actually arriving <b>here</b>.
       They should match closely &mdash; this panel follows the tracker
@@ -114,6 +122,7 @@
   <section class="panel">
     <h3>Projector View</h3>
     <button id="syncProjectorBtn">Sync projector to this view</button>
+    <button id="alignToProjectorBtn">Take this view back to the projector</button>
     <p id="projectorStatus" class="hint"></p>
     <details class="what">
       <summary>What this is</summary>
@@ -129,6 +138,15 @@
       the projector mirrors you continuously and this tracks it live;
       switch it off and both freeze on that view. Stored in the scene, so
       it survives a reload.</p>
+      <p><b>Take this view back to the projector</b> &mdash; the opposite
+      direction: it moves <i>your own</i> view onto the rectangle the
+      projector is showing and does not touch the projector at all. Use it
+      after refreshing the tab or panning away, when you want to be
+      looking at the table again. It zooms to fit, so you see everything
+      the projector does even if this window is a different shape.</p>
+      <p>It is refused while sync view is on, because then the projector
+      is already mirroring you and moving your view would drag the
+      projector along with it.</p>
       <p class="caution">Owlbear's own one-shot <b>Sync View</b> button
       does not work with this. It moves the projector without changing
       any state an extension can see &mdash; there is no viewport event,

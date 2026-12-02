@@ -550,7 +550,7 @@ async function onSample(data) {
       ? `Tracking (${latestPhysicalTokens.length} tokens, `
         + `${data.fps.toFixed(0)}fps camera`
         + (arrHz ? `, ${arrHz.toFixed(0)}/s here` : "")
-        + lagLabel() + ")"
+        + lagLabel() + motionLabel() + ")"
       : "Camera disconnected",
     data.connected ? "ready" : "warn");
   autoMatchByName();
@@ -955,6 +955,22 @@ function updateTargets() {
 let _rectRefreshInFlight = false;
 let _lastRectRefreshAt = 0;
 
+// Animation-loop health, measured rather than assumed.
+//
+// Every property the easing relies on is stated in terms of the tick
+// rate -- "three or four steps across a ~100ms sample segment" -- and
+// nothing checked that the loop actually ACHIEVES that rate. It cannot
+// be taken for granted: each tick ends in an updateItems, which is a
+// postMessage into the parent frame plus a broadcast to every connected
+// client, and a browser throttles setInterval hard in a background tab.
+// If the loop is really running at 5Hz there is at most one step per
+// leg, which looks exactly like the token jumping straight to each new
+// reading however correct the curve is.
+let _pushInFlight = false;
+let _lastPushAt = 0;
+let pushRateHz = 0;        // ticks that actually RAN, per second
+let pushWriteMs = 0;       // what updateItems costs, per tick
+
 async function pushTick() {
   if (travelling) return;          // see Travel Mode
   if (!anchorCtx) return;
@@ -963,6 +979,18 @@ async function pushTick() {
   // interpolation further down need it, and taking the clock twice in
   // one tick would let them disagree about when "now" is.
   const now = performance.now();
+
+  // Achieved rate, not the configured one: ticks skipped because the
+  // previous one was still in flight are excluded, so this is the real
+  // number of animation frames the token gets per second.
+  if (_lastPushAt) {
+    const dt = now - _lastPushAt;
+    if (dt > 0 && dt < 2000) {
+      const hz = 1000 / dt;
+      pushRateHz = pushRateHz ? 0.9 * pushRateHz + 0.1 * hz : hz;
+    }
+  }
+  _lastPushAt = now;
 
   // While sync view is on, the projector IS this view, so the rect has to
   // keep up with the pan rather than with the tracker poll. Refreshing it
@@ -1074,6 +1102,7 @@ async function pushTick() {
 
   if (updates.length === 0) return;
   const byId = new Map(updates.map((u) => [u.id, u]));
+  const wroteAt = performance.now();
   await OBR.scene.items.updateItems(
     updates.map((u) => u.id),
     (items) => {
@@ -1084,12 +1113,34 @@ async function pushTick() {
       }
     }
   );
+  // The one cost in this loop that is not ours. If it exceeds the tick
+  // interval the loop cannot run at the configured rate no matter what,
+  // and the ceiling on smoothness is Owlbear's write path rather than
+  // anything tunable here -- worth being able to tell those apart.
+  const wrote = performance.now() - wroteAt;
+  pushWriteMs = pushWriteMs ? 0.8 * pushWriteMs + 0.2 * wrote : wrote;
 }
 
 function startPushLoop() {
   if (pushTimer) return;
-  pushTimer = setInterval(() => { pushTick().catch(() => {}); },
-                          PUSH_INTERVAL_MS);
+  // One tick at a time. setInterval does not wait for an async callback,
+  // so a tick slower than the interval used to be joined by the next one
+  // rather than replaced by it, and they then interleaved around their
+  // awaits. Two consequences, both of them visible as bad motion:
+  // renderVel is a finite difference over (now - lastRenderAt), so a
+  // second tick entering microseconds after the first measured a
+  // near-zero dt and produced a garbage velocity, which the NEXT leg
+  // then inherited as its starting tangent; and two updateItems calls
+  // could land out of order, putting an older position on the map after
+  // a newer one. Skipping the overlapping tick keeps the loop honest --
+  // it simply runs slower, which pushRateHz now reports.
+  pushTimer = setInterval(() => {
+    if (_pushInFlight) return;
+    _pushInFlight = true;
+    pushTick()
+      .catch(() => {})
+      .finally(() => { _pushInFlight = false; });
+  }, PUSH_INTERVAL_MS);
 }
 
 async function pushPositions() {
@@ -1430,6 +1481,11 @@ function watchSyncView() {
 // written, and this is the supported one-shot path.
 const SYNC_SETTLE_MS = 400;
 
+// animateTo resolves as soon as the move is accepted, not when the
+// camera has arrived, so confirming where we ended up has to wait the
+// travel out -- reading straight away measures a frame mid-flight.
+const VIEW_SETTLE_MS = 400;
+
 async function syncProjectorToThisView(statusEl) {
   statusEl.textContent = "Syncing the projector to this view...";
   try {
@@ -1449,6 +1505,72 @@ async function syncProjectorToThisView(statusEl) {
     statusEl.textContent =
       "Synced, but the viewport could not be read -- is a scene open?";
   }
+}
+
+// The inverse of syncProjectorToThisView: move THIS client's view to the
+// rectangle the projector is parked on, leaving the projector alone.
+//
+// Refreshing the tab or panning away leaves the operator looking
+// somewhere other than the table, and there is no way back to it by eye
+// -- the stored rect is the only record of where the projector points.
+//
+// animateTo rather than animateToBounds: fitting bounds leaves this view
+// on a slightly padded version of the rect, so pressing "sync projector
+// to this view" afterwards would push that padding onto the projector
+// and ratchet the zoom outwards on every round trip. An exact transform
+// round-trips cleanly.
+async function alignThisViewToProjector(statusEl) {
+  if (syncViewActive) {
+    statusEl.textContent =
+      "Sync view is ON, so the projector already mirrors this view -- "
+      + "moving here would move the projector with it. Switch sync off first.";
+    return;
+  }
+  if (!projectorRect) {
+    statusEl.textContent =
+      "No projector view stored yet, so there is nothing to go back to.";
+    return;
+  }
+  const r = projectorRect;
+  const size = viewportSizeCached() || await fetchViewportSize();
+  if (!size) {
+    statusEl.textContent =
+      "Could not read this window's size -- is a scene open?";
+    return;
+  }
+  // Contain rather than fill: everything the projector shows should be on
+  // screen here, even when this window is a different shape from the one
+  // the rect was captured in.
+  const scale = Math.min(size.w / r.w, size.h / r.h);
+  const cx = r.x + r.w / 2, cy = r.y + r.h / 2;
+  // `position` is where the SCENE ORIGIN lands on screen, so
+  // screen = scene * scale + position. Putting the rect's centre at the
+  // centre of this window solves for it directly. This is the same
+  // convention visibleSceneRect's comment was written about -- having it
+  // backwards is what once parked every token at scene (0, 0), so the
+  // result is measured below rather than assumed.
+  const position = { x: size.w / 2 - cx * scale, y: size.h / 2 - cy * scale };
+
+  statusEl.textContent = "Going back to the projector view...";
+  try {
+    await OBR.viewport.animateTo({ position, scale });
+  } catch (e) {
+    statusEl.textContent = `Could not move this view: ${e.message}`;
+    return;
+  }
+  await new Promise((res) => setTimeout(res, VIEW_SETTLE_MS));
+
+  const got = await visibleSceneRect().catch(() => null);
+  if (!got) {
+    statusEl.textContent = "Moved to the projector view (could not confirm it).";
+    return;
+  }
+  const off = Math.hypot((got.x + got.w / 2) - cx, (got.y + got.h / 2) - cy);
+  statusEl.textContent = off <= Math.max(1, 0.01 * r.w)
+    ? `Back on the projector view: ${r.w.toFixed(0)}x${r.h.toFixed(0)} scene `
+      + `units at (${r.x.toFixed(0)}, ${r.y.toFixed(0)}).`
+    : `Moved, but this view centres ${off.toFixed(0)} scene units away from `
+      + `the projector's -- the two are not aligned.`;
 }
 
 function describeProjector(reason) {
@@ -1527,6 +1649,19 @@ function wireUi() {
     });
   }
 
+  const backBtn = document.getElementById("alignToProjectorBtn");
+  if (backBtn) {
+    backBtn.addEventListener("click", async () => {
+      backBtn.disabled = true;
+      try {
+        await alignThisViewToProjector(
+          document.getElementById("projectorStatus"));
+      } finally {
+        backBtn.disabled = false;
+      }
+    });
+  }
+
   const dbEl = document.getElementById("deadbandMm");
   if (dbEl) {
     dbEl.value = String(deadbandMm);
@@ -1571,6 +1706,19 @@ function lagLabel() {
   if (serverAgeMs >= 1) parts.push(`${Math.round(serverAgeMs)}ms server`);
   if (sampleIntervalMs >= 1) parts.push(`${Math.round(sampleIntervalMs)}ms smoothing`);
   return parts.length ? `, lag ${parts.join(" + ")}` : "";
+}
+
+// How many animation frames a token is actually getting, and what the
+// scene write costs. Separate from lagLabel because this is not delay --
+// it is resolution. A leg can be timed perfectly and still look like a
+// jump if it is drawn twice.
+function motionLabel() {
+  if (!(pushRateHz >= 1)) return "";
+  const steps = sampleIntervalMs
+    ? (sampleIntervalMs / 1000) * pushRateHz : 0;
+  return `, ${Math.round(pushRateHz)}Hz motion`
+    + (steps ? ` (${steps.toFixed(1)} steps/sample)` : "")
+    + (pushWriteMs >= 1 ? `, ${Math.round(pushWriteMs)}ms write` : "");
 }
 
 function describeDeadband() {

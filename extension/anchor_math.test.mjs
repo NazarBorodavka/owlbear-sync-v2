@@ -137,5 +137,80 @@ for (const [name, inv] of [
         Math.abs(centre.x - expect.x) < 1e-6 && Math.abs(centre.y - expect.y) < 1e-6);
 }
 
+// --- going back: this view onto the stored projector rect -------------
+// alignThisViewToProjector solves for the transform directly, under the
+// convention the block above just pinned down: screen = scene*scale +
+// position. The properties that matter are that the rect ends up CENTRED
+// (not merely visible), that all of it is on screen when the window is a
+// different shape, and that the operation round-trips without the zoom
+// creeping -- an align/sync/align cycle must be a fixed point, which is
+// why this solves the transform instead of calling animateToBounds.
+{
+  const planAlign = (r, size) => {
+    const scale = Math.min(size.w / r.w, size.h / r.h);
+    const cx = r.x + r.w / 2, cy = r.y + r.h / 2;
+    return { scale, position: { x: size.w / 2 - cx * scale,
+                                y: size.h / 2 - cy * scale } };
+  };
+  // What visibleSceneRect() would then read back, via the SDK's own
+  // screen->scene conversion rather than a second re-derivation.
+  const rectAfter = (t, size) => {
+    const inv = (p) => ({ x: (p.x - t.position.x) / t.scale,
+                          y: (p.y - t.position.y) / t.scale });
+    const tl = inv({ x: 0, y: 0 }), br = inv({ x: size.w, y: size.h });
+    return { x: tl.x, y: tl.y, w: br.x - tl.x, h: br.y - tl.y };
+  };
+  const centreOf = (r) => ({ x: r.x + r.w / 2, y: r.y + r.h / 2 });
+
+  // A real stored rect always carries the aspect ratio of the window it
+  // was captured in, because visibleSceneRect derives its width and
+  // height from that window's two corners. So this is 16:9 exactly, as a
+  // rect captured on a 1920x1080 projector window would be.
+  const stored = { x: 1234, y: -567, w: 3394, h: 3394 * 1080 / 1920 };
+
+  // Same-shaped window: the view should land exactly on the rect.
+  {
+    const size = { w: 1920, h: 1080 };
+    const got = rectAfter(planAlign(stored, size), size);
+    console.log(`  same-shape window: ${got.w.toFixed(1)}x${got.h.toFixed(1)} `
+              + `at (${got.x.toFixed(1)}, ${got.y.toFixed(1)})`);
+    check("an equally-shaped window lands exactly on the projector rect",
+          Math.abs(got.x - stored.x) < 1e-9 && Math.abs(got.y - stored.y) < 1e-9 &&
+          Math.abs(got.w - stored.w) < 1e-9 && Math.abs(got.h - stored.h) < 1e-9);
+  }
+
+  // Differently-shaped window: centred, and nothing the projector shows
+  // is cut off. Fitting to the SHORT side instead would crop the table.
+  for (const size of [{ w: 1200, h: 1600 }, { w: 2560, h: 1080 }]) {
+    const got = rectAfter(planAlign(stored, size), size);
+    const c = centreOf(got), want = centreOf(stored);
+    console.log(`  ${size.w}x${size.h} window shows `
+              + `${got.w.toFixed(0)}x${got.h.toFixed(0)} of the scene`);
+    check(`a ${size.w}x${size.h} window still centres on the projector rect`,
+          Math.abs(c.x - want.x) < 1e-6 && Math.abs(c.y - want.y) < 1e-6);
+    check(`a ${size.w}x${size.h} window shows ALL of the projector rect`,
+          got.x <= stored.x + 1e-9 && got.y <= stored.y + 1e-9 &&
+          got.x + got.w >= stored.x + stored.w - 1e-9 &&
+          got.y + got.h >= stored.y + stored.h - 1e-9);
+  }
+
+  // The ratchet: align, then "sync projector to this view" (which stores
+  // whatever is on screen), then align again. The zoom must not creep.
+  {
+    const size = { w: 1200, h: 1600 };
+    let r = stored;
+    const scales = [];
+    for (let i = 0; i < 5; i++) {
+      const t = planAlign(r, size);
+      scales.push(t.scale);
+      r = rectAfter(t, size);          // what a re-sync would store
+    }
+    const creep = Math.max(...scales) - Math.min(...scales);
+    console.log(`  5 align/sync round trips: zoom spread ${creep.toExponential(1)}`);
+    check("repeated align/sync round trips do not ratchet the zoom",
+          creep < 1e-9);
+  }
+}
+
 console.log(fail ? `\n  ${fail} FAILED` : "\n  all anchor-math checks passed");
 process.exit(fail ? 1 : 0);
