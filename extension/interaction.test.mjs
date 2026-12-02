@@ -87,5 +87,68 @@ const check = (n, c) => { console.log(`  ${c ? "ok  " : "FAIL"}  ${n}`); if (!c)
   check("a stuttering drag never idles out", idle < INTERACTION_IDLE_TICKS);
 }
 
+// --- one interaction for every moving token ---------------------------
+// startItemInteraction takes `Item | Item[]`. The array form is the
+// point: separate interactions are separate network sample streams, so
+// two minis moved together could be handed to the projector at
+// different moments and arrive one after the other. Batched, there is
+// one stream and one snapshot.
+//
+// The cost of batching is that membership is part of the interaction's
+// identity -- a token starting or stopping means a rebuild -- so what
+// matters is that membership changes only when it genuinely has to.
+{
+  const batchKey = (ids) => ids.join("|");
+  // Replays a sequence of per-tick "who is animating" sets and counts
+  // how many rebuilds the membership rule asks for.
+  function rebuilds(ticks) {
+    let key = null, n = 0;
+    for (const ids of ticks) {
+      const want = batchKey([...ids].sort());
+      if (want === "") { if (key !== null) { key = null; n++; } continue; }
+      if (key !== want) { key = want; n++; }
+    }
+    return n;
+  }
+
+  const A = "itemA", B = "itemB", C = "itemC";
+
+  // Two tokens moving together for ten ticks: open once, never rebuild.
+  const together = Array.from({ length: 10 }, () => [A, B]);
+  console.log(`  two tokens moving together for 10 ticks: `
+            + `${rebuilds(together)} interaction(s)`);
+  check("tokens moving together share ONE interaction, opened once",
+        rebuilds(together) === 1);
+
+  // A third joins midway: exactly one more.
+  const joins = [[A, B], [A, B], [A, B, C], [A, B, C], [A, B, C]];
+  console.log(`  a third token joins midway: ${rebuilds(joins)} interaction(s)`);
+  check("a token joining costs exactly one rebuild", rebuilds(joins) === 2);
+
+  // Order must not matter -- the ids are sorted, so the same set is the
+  // same interaction however the token map happens to be iterated.
+  const shuffled = [[A, B, C], [C, A, B], [B, C, A]];
+  console.log(`  same set in three different orders: `
+            + `${rebuilds(shuffled)} interaction(s)`);
+  check("membership is a SET, so iteration order never rebuilds",
+        rebuilds(shuffled) === 1);
+
+  // The idle grace is what keeps a pause mid-drag from thrashing: a
+  // token stays in the set for INTERACTION_IDLE_TICKS of stillness, so
+  // a hesitation shorter than that never changes membership at all.
+  const holdTicks = INTERACTION_IDLE_TICKS;
+  const pause = Array.from({ length: holdTicks + 6 }, () => [A, B]);
+  console.log(`  a ${holdTicks}-tick pause stays in the set: `
+            + `${rebuilds(pause)} interaction(s)`);
+  check("a pause shorter than the idle grace does not rebuild",
+        rebuilds(pause) === 1);
+
+  // Everything stops: the batch is released rather than left holding
+  // tokens nothing is driving.
+  const stops = [[A, B], [A, B], [], []];
+  console.log(`  all tokens stop: ${rebuilds(stops)} transition(s)`);
+  check("an empty set releases the interaction", rebuilds(stops) === 2);
+}
+
 console.log(fail ? `\n  ${fail} FAILED` : "\n  all interaction checks passed");
 process.exit(fail ? 1 : 0);

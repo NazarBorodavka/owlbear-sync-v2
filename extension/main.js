@@ -939,11 +939,15 @@ function updateTargets() {
     delete lastMeasuredAt[key];
     delete renderVel[key];
     delete lastRenderAt[key];
-    // A marker genuinely off the table must not keep an interaction open
-    // against a token nothing is driving.
-    closeInteraction(key, sentScene[key]).catch(() => {});
-    delete sentScene[key];
     delete idleTicks[key];
+    // sentScene is deliberately NOT dropped here. A marker that was
+    // being animated is in the batched interaction, which holds its
+    // position as a local override; losing it from the membership set
+    // next tick triggers a rebuild, and that rebuild COMMITS from
+    // sentScene. Clearing it first would drop the override without
+    // committing, so the token would snap back to wherever the last
+    // commit happened to leave it. It is one point per marker, bounded
+    // by the codebook, and it is overwritten if the marker returns.
   }
 
   for (const pt of latestPhysicalTokens) {
@@ -1116,71 +1120,118 @@ let _lastRectRefreshAt = 0;
 // guaranteed to follow a token mid-interaction; they catch up when the
 // interaction is committed. That is why idle commits are not deferred
 // indefinitely.
-const interactions = {};        // key -> { update, stop, startedAt, itemId }
-const interactionPending = {};  // key -> true while startItemInteraction is in flight
-const interactionFailedAt = {}; // key -> when the last attempt failed
-const sentScene = {};           // key -> last scene position pushed, by either path
-const idleTicks = {};           // key -> consecutive ticks with no movement
+// ONE interaction covering every token currently being animated.
+//
+// OBR.interaction is Owlbear's own channel for continuous movement:
+// "high frequency updates are applied in real-time locally but sampled
+// at a lower frequency to be sent over the network to other players. On
+// the receiving end low frequency snapshots are buffered and
+// interpolated to ensure smooth playback."
+//
+// startItemInteraction takes `Item | Item[]`, and the array form is the
+// reason this is one interaction and not one per token. Separate
+// interactions are separate sample streams, so the projector -- a
+// receiving client -- can be handed their snapshots at different
+// moments and show two minis that moved together arriving one after the
+// other. Batched, there is a single stream and a single snapshot, so
+// they land in the same frame on every client.
+//
+// Only motion goes through it. A jump still goes through
+// scene.items.updateItems, because an interaction is a transient local
+// override: the scene is not changed until something commits it, and a
+// teleport wants to be a real, persisted, single-step move.
+//
+// `position` is on Owlbear's documented list of interactive values. The
+// docs also say the fast path "works by skipping the processing of any
+// hierarchy data", so attachments are not guaranteed to follow a token
+// mid-interaction; they catch up on commit, which is why an idle token
+// is committed rather than held indefinitely.
+let batch = null;              // { update, stop, startedAt, ids, index }
+let batchPending = false;      // startItemInteraction in flight
+let batchFailedAt = undefined; // when the last attempt failed
+const sentScene = {};          // key -> last scene position pushed, either path
+const idleTicks = {};          // key -> consecutive ticks with no movement
 
-function openInteraction(key, item, now) {
-  if (interactions[key] || interactionPending[key]) return;
-  const failed = interactionFailedAt[key];
-  if (failed !== undefined && (now - failed) < INTERACTION_RETRY_MS) return;
-  interactionPending[key] = true;
-  OBR.interaction.startItemInteraction(item)
+// Membership is the sorted item ids, so a change of WHICH tokens are
+// moving is a single cheap comparison.
+const batchKey = (ids) => ids.join("|");
+
+function openBatch(items, now) {
+  if (batch || batchPending) return;
+  if (batchFailedAt !== undefined && (now - batchFailedAt) < INTERACTION_RETRY_MS) {
+    return;
+  }
+  batchPending = true;
+  // Sorted, because the membership key is compared against a sorted
+  // list every tick. Keyed on the natural map order instead, the two
+  // would disagree whenever that order was not already sorted, and the
+  // batch would be torn down and rebuilt on EVERY tick. Sorting the
+  // items (not just the ids) also keeps `index` aligned with the draft
+  // array the dispatch writes into.
+  const ordered = [...items].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  const ids = ordered.map((i) => i.id);
+  OBR.interaction.startItemInteraction(ordered)
     .then(([update, stop]) => {
-      // The mapping may have changed while this was in flight, in which
-      // case the interaction is for an item we no longer drive.
-      if (mapping[key] !== item.id) { stop(); return; }
-      interactions[key] = {
-        update, stop, startedAt: performance.now(), itemId: item.id,
+      batch = {
+        update, stop, startedAt: performance.now(), ids,
+        key: batchKey(ids),
+        // Where each item sits in the draft array, so a dispatch does
+        // not have to search it per token per tick.
+        index: new Map(ids.map((id, i) => [id, i])),
       };
-      delete interactionFailedAt[key];
+      batchFailedAt = undefined;
     })
-    .catch(() => { interactionFailedAt[key] = performance.now(); })
-    .finally(() => { delete interactionPending[key]; });
+    .catch(() => { batchFailedAt = performance.now(); })
+    .finally(() => { batchPending = false; });
 }
 
-// Commit where the token actually is, THEN release it.
+// Commit where the tokens actually are, THEN release them.
 //
-// Order matters. An interaction only overrides the position locally, so
-// stopping first would snap the token back to whatever the scene still
-// says until the write lands a few milliseconds later -- a visible
-// twitch at the end of every move. Writing first means the scene
-// already agrees before the override is dropped, so releasing it
-// changes nothing on screen.
-async function closeInteraction(key, commitAt) {
-  const live = interactions[key];
+// Order matters. An interaction only overrides position locally, so
+// stopping first would snap every token back to whatever the scene
+// still says until the write lands a few milliseconds later -- a twitch
+// at the end of every move. Writing first means the scene already
+// agrees before the override is dropped.
+async function closeBatch(commits) {
+  const live = batch;
   if (!live) return;
-  delete interactions[key];
-  delete idleTicks[key];
-  // Hold the same guard openInteraction respects, for as long as the
-  // commit takes. Without it the re-arm path -- which runs every 20s on
-  // any token being moved -- would clear interactions[key] here and let
-  // the very next tick open a REPLACEMENT while this one is still
-  // awaiting its commit and has not been stopped yet. Two live
-  // interactions on one item, with no defined answer as to which
-  // override wins, and a twitch when the loser is released.
-  interactionPending[key] = true;
+  batch = null;
+  // Hold the same guard opening respects, so the re-arm path cannot
+  // clear `batch` here and let the next tick open a replacement while
+  // this one is still awaiting its commit and has not been stopped.
+  batchPending = true;
   try {
-    if (commitAt) {
-      await OBR.scene.items.updateItems([live.itemId], (items) => {
-        for (const item of items) item.position = commitAt;
+    const ids = Object.keys(commits || {});
+    if (ids.length) {
+      await OBR.scene.items.updateItems(ids, (items) => {
+        for (const item of items) {
+          const p = commits[item.id];
+          if (p) item.position = p;
+        }
       });
-      sentScene[key] = commitAt;
     }
   } catch (e) {
-    // Nothing useful to do; the stop below still has to happen or the
-    // token stays stuck under a dead override.
+    // Nothing useful to do, and the stop below still has to happen or
+    // the tokens stay stuck under a dead override.
   }
   try { live.stop(); } catch (e) { /* already gone */ }
-  delete interactionPending[key];
+  batchPending = false;
+}
+
+// Everything the batch is holding, as an id -> position map, so a close
+// can commit the last rendered position of each.
+function batchCommits() {
+  if (!batch) return {};
+  const out = {};
+  for (const [key, itemId] of Object.entries(mapping)) {
+    if (batch.index.has(itemId) && sentScene[key]) out[itemId] = sentScene[key];
+  }
+  return out;
 }
 
 function closeAllInteractions() {
-  for (const key of Object.keys(interactions)) {
-    closeInteraction(key, sentScene[key]).catch(() => {});
-  }
+  closeBatch(batchCommits()).catch(() => {});
+  for (const k of Object.keys(idleTicks)) delete idleTicks[k];
 }
 
 // Animation-loop health, measured rather than assumed.
@@ -1261,7 +1312,9 @@ async function pushTick() {
   // sample period and nothing else -- predictable rather than a tail
   // that asymptotes.
 
-  const updates = [];
+  const updates = [];      // scene writes: jumps, and the opening tick
+  const animating = [];    // tokens the batched interaction should carry
+  let wantRebuild = false; // membership changed, or the batch must retire
   for (const [key, tgt] of Object.entries(targetMm)) {
     const itemId = mapping[key];
     if (!itemId) continue;
@@ -1310,7 +1363,7 @@ async function pushTick() {
     // so every tick would measure a large distance, no token would ever
     // look idle, and the interaction would never commit. For that case
     // only, compare against the last position we dispatched.
-    const ref = interactions[key]
+    const ref = (batch && batch.index.has(itemId))
       ? (sentScene[key] || targetItem.position)
       : targetItem.position;
     const dist = Math.hypot(ref.x - scenePoint.x, ref.y - scenePoint.y);
@@ -1335,25 +1388,15 @@ async function pushTick() {
     // this also stops the ticking once everything is at rest -- no
     // endless sub-pixel writes to a scene nobody is moving.
     const moving = dist > MIN_MOVE_SCENE_UNITS;
-    const live = interactions[key];
-
-    // An interaction belongs to one item. If the pairing moved to a
-    // different token, the old one has to be released before the new one
-    // can be driven.
-    if (live && live.itemId !== itemId) {
-      closeInteraction(key, sentScene[key]).catch(() => {});
-      continue;
-    }
+    const held = Boolean(batch && batch.index.has(itemId));
 
     if (!seg) {
       // A jump. Deliberately NOT through the interaction: this wants to
       // be a real single-step move that persists, and an interaction is
-      // a transient local override. Release any interaction first so it
-      // cannot keep overriding the position we are about to write.
-      if (live) {
-        closeInteraction(key, null).catch(() => {});
-        continue;                     // write it on the next tick
-      }
+      // only a local override. If the batch is holding this token it
+      // has to let go first, or it would keep overriding the position
+      // about to be written.
+      if (held) { wantRebuild = true; continue; }
       if (moving) {
         updates.push({ id: itemId, position: scenePoint });
         sentScene[key] = scenePoint;
@@ -1361,44 +1404,65 @@ async function pushTick() {
       continue;
     }
 
-    // Animated motion. Drive it through the interaction.
+    // Animated motion. Stay in the batch through a brief pause, so a
+    // hesitation mid-drag does not cost a rebuild, then drop out.
     if (!moving) {
-      // Still. Hold the interaction briefly in case this is a pause
-      // mid-drag, then commit and release it.
       idleTicks[key] = (idleTicks[key] || 0) + 1;
-      if (live && idleTicks[key] >= INTERACTION_IDLE_TICKS) {
-        closeInteraction(key, sentScene[key] || scenePoint).catch(() => {});
+      if (idleTicks[key] < INTERACTION_IDLE_TICKS && held) {
+        animating.push({ key, itemId, scenePoint, item: targetItem });
       }
       continue;
     }
     idleTicks[key] = 0;
+    animating.push({ key, itemId, scenePoint, item: targetItem });
+  }
 
-    if (live) {
-      // Retire it before Owlbear's 30s expiry would silently stop
-      // sending to the projector. Committing here also lets any
-      // attachments catch up, since the interaction fast path skips
-      // hierarchy processing.
-      if ((now - live.startedAt) >= INTERACTION_REARM_MS) {
-        closeInteraction(key, scenePoint).catch(() => {});
-        continue;                     // a fresh one opens next tick
-      }
-      try {
-        live.update((draft) => { draft.position = scenePoint; });
-        sentScene[key] = scenePoint;
-      } catch (e) {
-        // The interaction died under us; drop it and let the next tick
-        // fall back to a scene write while a new one opens.
-        delete interactions[key];
-      }
-      continue;
+  // ---- one interaction for everything that is animating -------------
+  //
+  // Decided once per tick over the whole set rather than per token, so
+  // the tokens share a single interaction and therefore a single
+  // network snapshot: two minis moved together arrive together on the
+  // projector instead of one after the other.
+  const wantIds = animating.map((a) => a.itemId).sort();
+  const wantKey = batchKey(wantIds);
+
+  if (batch && !wantRebuild) {
+    // Retire before Owlbear's 30s expiry, which would otherwise stop
+    // sending to other clients while still updating locally -- silent,
+    // and one-sided. Committing also lets attachments catch up, since
+    // the interaction fast path skips hierarchy processing.
+    if ((now - batch.startedAt) >= INTERACTION_REARM_MS) wantRebuild = true;
+    // Membership changed: a token started or finished moving.
+    else if (batch.key !== wantKey) wantRebuild = true;
+  }
+
+  if (batch && wantRebuild) {
+    closeBatch(batchCommits()).catch(() => {});
+  } else if (batch) {
+    try {
+      // ONE dispatch carrying every moving token.
+      batch.update((draft) => {
+        for (const a of animating) {
+          const i = batch.index.get(a.itemId);
+          if (i !== undefined) draft[i].position = a.scenePoint;
+        }
+      });
+      for (const a of animating) sentScene[a.key] = a.scenePoint;
+    } catch (e) {
+      // It died under us. Drop it; the next tick falls back to scene
+      // writes while a replacement opens.
+      batch = null;
     }
+  }
 
-    // No interaction yet. Open one, and keep the token moving through
-    // the scene API in the meantime so the first moments of a move are
-    // not dropped while that round trip completes.
-    openInteraction(key, targetItem, now);
-    updates.push({ id: itemId, position: scenePoint });
-    sentScene[key] = scenePoint;
+  if (!batch && animating.length) {
+    // Opening is a round trip, so keep the tokens moving through the
+    // scene API meanwhile rather than dropping the start of a move.
+    openBatch(animating.map((a) => a.item), now);
+    for (const a of animating) {
+      updates.push({ id: a.itemId, position: a.scenePoint });
+      sentScene[a.key] = a.scenePoint;
+    }
   }
 
   if (updates.length === 0) return;
@@ -2037,7 +2101,7 @@ function motionLabel() {
   // by the receiving client, a scene write is not -- so "is it actually
   // using interactions" is the first thing to ask if the projector looks
   // worse than this screen.
-  const live = Object.keys(interactions).length;
+  const live = batch ? batch.ids.length : 0;
   return `, ${Math.round(pushRateHz)}Hz motion`
     + (steps ? ` (${steps.toFixed(1)} steps/sample)` : "")
     + (live ? `, ${live} interactive` : "")
