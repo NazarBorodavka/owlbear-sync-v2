@@ -265,6 +265,19 @@
     </details>
   </section>
 
-  <script type="module" src="main.js"></script>
+  <!-- The build is in the URL on purpose.
+
+       Cache-Control: no-cache is already sent for these files, and a
+       hard refresh still did not pick up a new main.js -- the panel is
+       an iframe inside Owlbear, and something along that path serves it
+       without revalidating. Headers are a request; a different URL is
+       not. When the build changes this src changes, so nothing can hand
+       back the old file.
+
+       This matters more than it sounds: an Owlbear tab running JS from
+       several deploys ago is indistinguishable, from the table, from a
+       fix that did not work, and that has already sent this project
+       chasing two phantom causes. -->
+  <script type="module" src="main.js?v=__BUILD_COMMIT__"></script>
 </body>
 </html>

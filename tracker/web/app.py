@@ -166,7 +166,22 @@ def _register_routes(app):
         API it calls, so the extension's fetch() calls need no CORS
         configuration -- the manifest URL given to Owlbear Rodeo is just
         this tracker's own /extension/manifest.json."""
-        return send_from_directory(EXTENSION_DIR, filename)
+        resp = send_from_directory(EXTENSION_DIR, filename)
+        # no-STORE, not merely no-cache.
+        #
+        # no-cache was already being sent and a hard refresh still served
+        # an old main.js: the panel is an iframe inside Owlbear, and
+        # something on that path was handing back a stored copy without
+        # revalidating. no-cache is permission to keep a copy provided it
+        # is checked; no-store is instruction not to keep one.
+        #
+        # The cost is re-fetching ~100KB when the panel opens, over a
+        # LAN. The alternative cost is measured in debugging sessions:
+        # a tab running JS from several deploys ago looks exactly like a
+        # fix that did not work, and has already sent this project after
+        # two phantom causes.
+        resp.headers["Cache-Control"] = "no-store, max-age=0"
+        return resp
 
     @app.route("/api/version")
     def api_version():

@@ -57,7 +57,8 @@ ENV BUILD_COMMIT=$BUILD_COMMIT
 # -- which is indistinguishable from a fix that did nothing, and has
 # cost more than one round of debugging here. With the build stamped
 # into the file itself the panel can compare the two and say so.
-RUN sed -i "s/__BUILD_COMMIT__/${BUILD_COMMIT}/" ./extension/main.js
+RUN sed -i "s/__BUILD_COMMIT__/${BUILD_COMMIT}/" ./extension/main.js \
+ && sed -i "s/__BUILD_COMMIT__/${BUILD_COMMIT}/" ./extension/index.html
 
 EXPOSE 5000
 CMD ["python", "-m", "tracker.web.app"]
