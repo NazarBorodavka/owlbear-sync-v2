@@ -76,6 +76,54 @@ def test_playarea_calibration_available_immediately():
           "with no camera connected")
 
 
+def test_lens_captures_are_taken_at_full_resolution():
+    """Lens calibration must be fitted at the resolution it is applied
+    at. The dashboard used to build its own captures by drawing the
+    preview <img> onto a canvas, and that preview is downscaled to
+    PREVIEW_W before it leaves the server -- so the model was fitted to
+    a quarter-scale image and then used on the full-resolution frames
+    the tracker rectifies. Measured on the real rig that was 0.436px RMS
+    at 960 (1.74px at full scale) against 0.204px for a full-resolution
+    fit.
+
+    Captures are therefore taken server-side from the camera, and the
+    endpoint reports what it found so a miss is visible at capture time
+    rather than after the whole calibration fails.
+    """
+    import numpy as np
+    app = _fresh_app()
+    client = app.test_client()
+    auth = ("admin", "admin")
+
+    # No camera: the endpoint must say so rather than capturing nothing.
+    r = client.post("/api/calibration/lens/capture", auth=auth, json={})
+    assert r.status_code == 400, r.status_code
+    assert "camera" in r.get_json()["error"].lower()
+
+    class FakeCapture:
+        """Full-resolution frames, as the real capture delivers."""
+        def read(self):
+            return True, np.full((2160, 3840), 128, dtype=np.uint8)
+
+    app.runtime.capture = FakeCapture()
+    r = client.post("/api/calibration/lens/capture", auth=auth, json={})
+    body = r.get_json()
+    assert r.status_code == 200, body
+    # A blank frame has no checkerboard, so it must NOT be kept -- that
+    # is the feedback the old flow could not give.
+    assert body["found"] is False, body
+    assert body["count"] == 0, body
+    assert body["size"] == [3840, 2160], body
+    print(f"  capture reports size {body['size']} and refuses a frame with "
+          f"no board (found={body['found']})")
+
+    # And calibrating with nothing captured fails cleanly.
+    r = client.post("/api/calibration/lens", auth=auth, json={"square_mm": 20.0})
+    assert r.status_code == 400, r.status_code
+    assert "at least 4" in r.get_json()["error"]
+    print("  calibrating with too few captures is refused")
+
+
 def test_playarea_preview_does_not_persist():
     app = _fresh_app()
     client = app.test_client()
@@ -330,6 +378,7 @@ if __name__ == "__main__":
     test_requires_auth_on_protected_endpoints()
     test_names_round_trip()
     test_playarea_calibration_available_immediately()
+    test_lens_captures_are_taken_at_full_resolution()
     test_playarea_preview_does_not_persist()
     test_calibration_status_reflects_each_stage_independently()
     test_grid_measure_endpoint_with_injected_camera()

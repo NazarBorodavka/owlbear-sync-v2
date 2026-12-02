@@ -406,45 +406,49 @@ async function saveName(id, value) {
 // ---------------------------------------------------------------------
 // Lens calibration
 // ---------------------------------------------------------------------
-let chessboardFrames = [];
+let chessboardCount = 0;
 
-document.getElementById("captureChessboardBtn").addEventListener("click", () => {
-  if (!preview.src) return alert("Start the camera first");
-  // The lens is what turns the CAMERA's pixels straight, so it has to be
-  // measured on the camera's own image. The rectified view has already
-  // had the play-area homography applied to it, and calibrating from
-  // that measures the distortion of an image that no longer exists
-  // anywhere in the pipeline -- the result is not a worse calibration,
-  // it is a meaningless one. Nothing stopped this before, and the
-  // capture button silently used whichever view happened to be on
-  // screen.
-  if (previewView !== "raw") {
-    return alert("Switch to the Full camera view before capturing "
-      + "checkerboards.\n\nThe rectified view is already warped to the "
-      + "play area, so a lens calibration measured from it would be "
-      + "meaningless.");
+document.getElementById("captureChessboardBtn").addEventListener("click", async () => {
+  // Captured SERVER-SIDE at full resolution. This used to draw the
+  // preview <img> onto a canvas, but that preview is downscaled to 960
+  // wide before it leaves the server, so the lens model was fitted at a
+  // quarter of the resolution it gets applied at.
+  const out = document.getElementById("lensResult");
+  out.textContent = "Capturing...";
+  try {
+    const r = await api("/api/calibration/lens/capture", {
+      method: "POST", body: JSON.stringify({}),
+    });
+    chessboardCount = r.count;
+    document.getElementById("chessboardCount").textContent = r.count;
+    out.textContent = r.found
+      ? `Captured at ${r.size[0]}x${r.size[1]}. ${r.count} usable so far.`
+      : `Checkerboard NOT found in that frame -- it was not kept. `
+        + `Make sure the whole board is visible and well lit. `
+        + `${r.count} usable so far.`;
+  } catch (e) {
+    out.textContent = "Capture failed: " + e.message;
   }
-  const c = document.createElement("canvas");
-  c.width = preview.naturalWidth;
-  c.height = preview.naturalHeight;
-  c.getContext("2d").drawImage(preview, 0, 0);
-  chessboardFrames.push(c.toDataURL("image/jpeg", 0.92));
-  document.getElementById("chessboardCount").textContent = chessboardFrames.length;
 });
 
 document.getElementById("calibrateLensBtn").addEventListener("click", async () => {
-  if (chessboardFrames.length < 4) return alert("Capture at least 4 frames first");
+  if (chessboardCount < 4) return alert("Capture at least 4 frames first");
   try {
     const result = await api("/api/calibration/lens", {
       method: "POST",
       body: JSON.stringify({
-        frames: chessboardFrames,
         square_mm: parseFloat(document.getElementById("squareMm").value),
       }),
     });
+    const at = result.calibrated_at;
     document.getElementById("lensResult").textContent =
-      `Calibrated from ${result.frames_used}/${chessboardFrames.length} frames, RMS error ${result.rms_error.toFixed(2)}px`;
-    chessboardFrames = [];
+      `Calibrated from ${result.frames_used} frames at ${at[0]}x${at[1]}, `
+      + `RMS error ${result.rms_error.toFixed(3)}px. `
+      + (result.rms_error < 0.5
+          ? "Good."
+          : "Over 0.5px -- retake with the board tilted harder and pushed "
+            + "into the corners of the frame, where distortion is worst.");
+    chessboardCount = 0;
     document.getElementById("chessboardCount").textContent = "0";
     refreshStatus();
   } catch (e) {
@@ -454,6 +458,9 @@ document.getElementById("calibrateLensBtn").addEventListener("click", async () =
 
 document.getElementById("clearLensBtn").addEventListener("click", async () => {
   await api("/api/calibration/lens", { method: "DELETE" });
+  await api("/api/calibration/lens/capture", { method: "DELETE" }).catch(() => {});
+  chessboardCount = 0;
+  document.getElementById("chessboardCount").textContent = "0";
   refreshStatus();
 });
 

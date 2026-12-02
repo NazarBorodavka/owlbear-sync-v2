@@ -297,6 +297,50 @@ def _register_routes(app):
     # -----------------------------------------------------------------
     # Calibration: lens
     # -----------------------------------------------------------------
+    @app.route("/api/calibration/lens/capture", methods=["POST"])
+    @auth.login_required
+    def capture_chessboard():
+        """Grab ONE full-resolution frame for lens calibration, server-side.
+
+        The dashboard used to build these itself by drawing the preview
+        <img> onto a canvas. That preview is downscaled to PREVIEW_W=960
+        before it ever leaves the server, so every lens calibration was
+        being fitted to a quarter-scale JPEG and then applied to the
+        3840x2160 frames the tracker actually rectifies. Measured on this
+        rig: 0.436px RMS at 960, i.e. ~1.74px at full scale, against
+        0.204px for a calibration made from full-resolution frames. The
+        geometry was corrected elsewhere; this is about having a model
+        worth correcting with.
+
+        Reports whether the board was actually found, which the old flow
+        could not do until the whole calibration ran and failed.
+        """
+        import cv2
+        from ..vision.calibration.lens import find_chessboard
+        if app.runtime.capture is None:
+            return jsonify({"error": "camera is not connected -- "
+                           "start tracking first"}), 400
+        data = request.json or {}
+        cols = int(data.get("pattern_cols", 9))
+        rows = int(data.get("pattern_rows", 6))
+        ok, raw = app.runtime.capture.read()
+        if not ok or raw is None:
+            return jsonify({"error": "could not read a frame"}), 400
+        gray = raw if raw.ndim == 2 else _bgr_to_gray(raw)
+        gray = np.clip(gray, 0, 255).astype(np.uint8)
+        found = find_chessboard(gray, (cols, rows)) is not None
+        if found:
+            app.runtime.lens_frames.append(gray)
+        return jsonify({"found": bool(found),
+                        "count": len(app.runtime.lens_frames),
+                        "size": [int(gray.shape[1]), int(gray.shape[0])]})
+
+    @app.route("/api/calibration/lens/capture", methods=["DELETE"])
+    @auth.login_required
+    def clear_chessboards():
+        app.runtime.lens_frames.clear()
+        return jsonify({"ok": True, "count": 0})
+
     @app.route("/api/calibration/lens", methods=["POST"])
     @auth.login_required
     def calibrate_lens():
@@ -307,24 +351,38 @@ def _register_routes(app):
         import cv2
         data = request.json or {}
         frames_b64 = data.get("frames", [])
-        if len(frames_b64) < 4:
+        if frames_b64:
+            # Explicit frames still win, so a caller with its own
+            # captures (tests, scripts) is unaffected.
+            grays = []
+            for b64 in frames_b64:
+                raw = base64.b64decode(b64.split(",")[-1])
+                arr = np.frombuffer(raw, dtype=np.uint8)
+                img = cv2.imdecode(arr, cv2.IMREAD_GRAYSCALE)
+                if img is not None:
+                    grays.append(img)
+        else:
+            # The normal path: full-resolution frames already captured
+            # server-side, never downscaled for a browser.
+            grays = list(app.runtime.lens_frames)
+        if len(grays) < 4:
             return jsonify({"error": "need at least 4 chessboard captures at "
                            "different angles/positions"}), 400
-        grays = []
-        for b64 in frames_b64:
-            raw = base64.b64decode(b64.split(",")[-1])
-            arr = np.frombuffer(raw, dtype=np.uint8)
-            img = cv2.imdecode(arr, cv2.IMREAD_GRAYSCALE)
-            if img is not None:
-                grays.append(img)
         try:
             cal, per_frame_err = app.runtime.session.calibrate_lens(
                 grays, (int(data.get("pattern_cols", 9)), int(data.get("pattern_rows", 6))),
                 float(data.get("square_mm", 25.0)))
         except Exception as e:
             return jsonify({"error": str(e)}), 400
-        return jsonify({"rms_error": cal.rms_error, "per_frame_errors": per_frame_err,
-                       "frames_used": len(per_frame_err)})
+        app.runtime.lens_frames.clear()
+        return jsonify({"rms_error": cal.rms_error,
+                        "per_frame_errors": per_frame_err,
+                        "frames_used": len(per_frame_err),
+                        # The resolution the model was FITTED at. An RMS
+                        # means nothing without it: 0.44px measured on a
+                        # 960-wide preview is 1.7px on the frames this
+                        # gets applied to.
+                        "calibrated_at": list(cal.image_size)})
 
     @app.route("/api/calibration/lens", methods=["DELETE"])
     @auth.login_required

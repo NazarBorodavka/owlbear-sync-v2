@@ -101,6 +101,10 @@ class TrackerRuntime:
         # code managed 20 on a laptop that was not also serving a preview.
         self._preview_rect = None     # downscaled rectified view
         self._preview_raw = None      # downscaled raw (full camera FOV)
+        # Full-resolution chessboard captures held for lens calibration.
+        # Kept here rather than shipped to the browser and back, so the
+        # model is fitted at the resolution it will be applied at.
+        self.lens_frames = []
         # (x, y, r, id, coasting, age, id_stale) in preview px
         self._preview_tracks = []
         self._preview_scale = 1.0
