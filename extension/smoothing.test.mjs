@@ -13,7 +13,7 @@
 // about a model that had been replaced -- the same trap that caught the
 // flat-deadband block below once already.
 const SNAP_MM = 150;
-const TICK_MS = 30;          // PUSH_INTERVAL_MS
+const TICK_MS = 16;          // PUSH_INTERVAL_MS (~display rate)
 const SAMPLE_MS = 100;       // ~10fps tracker; measured per token at runtime
 const widthMm = 905, heightMm = 510;
 

@@ -99,12 +99,24 @@ const STILL_SAMPLES_TO_REST = 3;
 // covers ~50mm at 10fps -- so real drags stay smooth and only genuine
 // relocations snap.
 const SNAP_MM = 150.0;
-// ~33Hz. Three or four steps across a ~100ms sample segment, which is
-// enough for the constant-velocity interpolation to read as continuous
-// motion rather than as visible stepping. Not display rate: every write
-// here is a scene update broadcast to every connected client, and the
-// gate below means a table at rest costs nothing either way.
-const PUSH_INTERVAL_MS = 30;
+// ~62Hz, i.e. display rate, which is the whole point of the number.
+//
+// This was 30ms on the reasoning that "three or four steps across a
+// ~100ms sample segment" would read as continuous motion. Measured on
+// the real table, it does not: at a 10fps camera the loop achieved
+// exactly its 33Hz and got 3.2 redraws per sample, and a hand-moved mini
+// still looked like it was jumping to each new reading rather than
+// gliding to it. Three intermediate positions per 100ms is not motion,
+// it is three jumps -- the easing curve was right the whole time and was
+// simply being sampled too coarsely to be seen.
+//
+// 16ms doubles that to ~6 steps per sample. Going finer would be waste
+// rather than improvement: nothing can be shown between display
+// refreshes, and every write here is a scene update broadcast to every
+// connected client. The measured cost of one is 3ms, so a 16ms tick
+// leaves the loop comfortably inside its budget, and the gate below
+// still means a table at rest costs nothing at all.
+const PUSH_INTERVAL_MS = 16;
 // Minimum gap between projector-rect reads while sync view is on.
 //
 // Kept separate from PUSH_INTERVAL_MS deliberately. The rect refresh is
