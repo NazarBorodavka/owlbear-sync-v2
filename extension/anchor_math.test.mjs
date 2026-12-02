@@ -11,17 +11,8 @@ const inverseTransformPoint = (p, vp) =>
   ({ x: p.x / vp.scale + vp.x, y: p.y / vp.scale + vp.y });
 
 const sceneAnchor = (pt) => ({ x: pt.x_mm * pxPerMm, y: pt.y_mm * pxPerMm });
-// ONE scale for both axes, about the centre -- see fitScale in main.js.
-// Stretching each axis onto the window independently is only right when
-// the window is the same SHAPE as the play area, and silently
-// exaggerates one axis when it is not.
-const fitScale = (w, h) => Math.min(w / widthMm, h / heightMm);
-const viewportAnchor = (pt, vp) => {
-  const s = fitScale(vw, vh);
-  return inverseTransformPoint(
-    { x: vw / 2 + (pt.x_mm - widthMm / 2) * s,
-      y: vh / 2 + (pt.y_mm - heightMm / 2) * s }, vp);
-};
+const viewportAnchor = (pt, vp) => inverseTransformPoint(
+  { x: (pt.x_mm / widthMm) * vw, y: (pt.y_mm / heightMm) * vh }, vp);
 
 const tok = { x_mm: 452.5, y_mm: 255 };   // dead centre of the play area
 // scale such that one 40mm cell spans 40mm of table: screen px per mm is
@@ -77,13 +68,10 @@ check("play-area centre maps to viewport centre",
 // size from the host's -- Owlbear's sync view copies position and scale
 // between clients, not window size.
 console.log("");
-const projectorAnchor = (pt, rect) => {
-  const s = fitScale(rect.w, rect.h);
-  return {
-    x: rect.x + rect.w / 2 + (pt.x_mm - widthMm / 2) * s,
-    y: rect.y + rect.h / 2 + (pt.y_mm - heightMm / 2) * s,
-  };
-};
+const projectorAnchor = (pt, rect) => ({
+  x: rect.x + (pt.x_mm / widthMm) * rect.w,
+  y: rect.y + (pt.y_mm / heightMm) * rect.h,
+});
 const visibleSceneRect = (vp, w, h) =>
   ({ x: vp.x, y: vp.y, w: w / vp.scale, h: h / vp.scale });
 
@@ -224,66 +212,11 @@ for (const [name, inv] of [
   }
 }
 
-// --- one scale for both axes ------------------------------------------
-// The long-standing vertical misalignment was arithmetic, not
-// calibration. Each axis used to be stretched onto the window
-// independently, which is right only when the window is the same SHAPE
-// as the play area. A 16:10 window against a 16:9 play area made
-// millimetres 10.9% bigger vertically than horizontally -- and the
-// horizontal always looked perfect, because width is what effectively
-// set the scale, so re-measuring the play area could never fix it.
-{
-  const PA = { w: 905, h: 510 };                    // 1.7745, i.e. 16:9
-  const iso = (rect, xMm, yMm) => {
-    const s = Math.min(rect.w / PA.w, rect.h / PA.h);
-    return { x: rect.x + rect.w / 2 + (xMm - PA.w / 2) * s,
-             y: rect.y + rect.h / 2 + (yMm - PA.h / 2) * s, s };
-  };
-  const aniso = (rect, xMm, yMm) => ({
-    x: rect.x + (xMm / PA.w) * rect.w,
-    y: rect.y + (yMm / PA.h) * rect.h,
-  });
-
-  // A 16:10 window, as the laptop has.
-  const win = { x: 0, y: 0, w: 1920, h: 1200 };
-
-  // THE property: a millimetre is the same distance whichever way it is
-  // measured. Walk the same 100mm across and down and compare.
-  const o = iso(win, 0, 0), ax = iso(win, 100, 0), ay = iso(win, 0, 100);
-  const dx = Math.hypot(ax.x - o.x, ax.y - o.y);
-  const dy = Math.hypot(ay.x - o.x, ay.y - o.y);
-  console.log(`  isotropic: 100mm across = ${dx.toFixed(4)}, down = ${dy.toFixed(4)}`);
-  check("100mm covers the same distance across as down", Math.abs(dx - dy) < 1e-9);
-
-  const bo = aniso(win, 0, 0), bx = aniso(win, 100, 0), by = aniso(win, 0, 100);
-  const bdx = Math.hypot(bx.x - bo.x, bx.y - bo.y);
-  const bdy = Math.hypot(by.x - bo.x, by.y - bo.y);
-  console.log(`  the old mapping: across ${bdx.toFixed(4)}, down ${bdy.toFixed(4)}`
-            + `  -> vertical ${((bdy / bdx - 1) * 100).toFixed(1)}% too big`);
-  check("the old mapping really did exaggerate one axis", bdy / bdx > 1.10);
-
-  // A window the SAME shape as the play area is unaffected either way,
-  // which is why this never showed up on a 16:9 screen.
-  const sq = { x: 0, y: 0, w: 1920, h: 1920 / (PA.w / PA.h) };
-  const q = iso(sq, 0, 0), qx = iso(sq, 100, 0), qy = iso(sq, 0, 100);
-  const qa = aniso(sq, 0, 0), qax = aniso(sq, 100, 0), qay = aniso(sq, 0, 100);
-  check("on a window shaped like the play area the two agree",
-        Math.abs((qx.x - q.x) - (qax.x - qa.x)) < 1e-6
-     && Math.abs((qy.y - q.y) - (qay.y - qa.y)) < 1e-6);
-
-  // The centre is the fixed point, which is why the middle of the table
-  // was always right and the error grew towards the edges.
-  const mid = iso(win, PA.w / 2, PA.h / 2);
-  check("the play-area centre lands at the view centre",
-        Math.abs(mid.x - (win.x + win.w / 2)) < 1e-9
-     && Math.abs(mid.y - (win.y + win.h / 2)) < 1e-9);
-
-  // And the play area fits: nothing is pushed outside the view.
-  const tl = iso(win, 0, 0), br = iso(win, PA.w, PA.h);
-  check("the whole play area fits inside the view",
-        tl.x >= win.x - 1e-9 && tl.y >= win.y - 1e-9
-     && br.x <= win.x + win.w + 1e-9 && br.y <= win.y + win.h + 1e-9);
-}
+// NOTE: a one-scale-for-both-axes mapping was tried here and REVERTED.
+// It is the physically sensible model -- a projector does not stretch
+// one axis more than the other -- and it measurably made alignment
+// worse on the real table. No test asserts either model until there are
+// measurements to derive one from; see placementDiagnostics in main.js.
 
 console.log(fail ? `\n  ${fail} FAILED` : "\n  all anchor-math checks passed");
 process.exit(fail ? 1 : 0);

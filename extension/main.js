@@ -841,49 +841,29 @@ async function refreshAnchorContext() {
   }
 }
 
-// ONE scale for both axes, about the centre.
+// REVERTED to a per-axis mapping, because one scale measurably made it
+// worse on the real table.
 //
-// This is the correction for the long-standing vertical misalignment,
-// and the reason it took so long to find is that it looked like a
-// calibration fault when it was arithmetic.
-//
-// Each axis used to be stretched onto the window independently --
-// xMm/widthMm * rect.w and yMm/heightMm * rect.h -- which is only right
-// when the window happens to be the same SHAPE as the play area. A
-// 16:10 window against a 16:9 play area gives x 1.1050e-3 and y
-// 1.2255e-3 scene units per mm: vertical exaggerated by 10.9%. The
-// horizontal always looked perfect because width is what effectively
-// set the scale, and the error grew from the top edge, so re-measuring
-// the play area could never fix it -- the play area was right.
-//
-// A projector does not stretch one axis more than the other, so neither
-// should this. One scale, chosen to FIT the play area inside the view,
-// placed about the view's centre -- which is also the point two synced
-// clients agree on, so a cast screen of a different shape still lines
-// up as long as the play area fits inside it.
-function fitScale(ctx, w, h) {
-  return Math.min(w / ctx.widthMm, h / ctx.heightMm);
-}
-
+// The reasoning for one scale still looks right on paper -- a projector
+// does not stretch one axis more than the other -- but it was argued
+// from a model of the setup rather than from measurements of it, and
+// the table disagreed. Three different models have now been wrong about
+// this, so the next change waits for numbers: see diagLine below, which
+// reports the viewport, the rect and the scale each axis actually ends
+// up with.
 async function mmToScene(xMm, yMm, ctx) {
   if (ctx.mode === "projector") {
-    const r = ctx.rect;
-    const s = fitScale(ctx, r.w, r.h);
     return {
-      x: r.x + r.w / 2 + (xMm - ctx.widthMm / 2) * s,
-      y: r.y + r.h / 2 + (yMm - ctx.heightMm / 2) * s,
+      x: ctx.rect.x + (xMm / ctx.widthMm) * ctx.rect.w,
+      y: ctx.rect.y + (yMm / ctx.heightMm) * ctx.rect.h,
     };
   }
   if (ctx.mode === "viewport") {
-    const s = fitScale(ctx, ctx.w, ctx.h);
     return OBR.viewport.inverseTransformPoint({
-      x: ctx.w / 2 + (xMm - ctx.widthMm / 2) * s,
-      y: ctx.h / 2 + (yMm - ctx.heightMm / 2) * s,
+      x: (xMm / ctx.widthMm) * ctx.w,
+      y: (yMm / ctx.heightMm) * ctx.h,
     });
   }
-  // Scene anchoring is already isotropic, and is anchored on the map
-  // ORIGIN rather than a view centre by definition -- it exists to be
-  // independent of what anyone is looking at.
   return { x: xMm * ctx.pxPerMm, y: yMm * ctx.pxPerMm };
 }
 
@@ -2043,6 +2023,20 @@ function wireUi() {
     });
   }
 
+  const diagBtn = document.getElementById("diagBtn");
+  if (diagBtn) {
+    diagBtn.addEventListener("click", async () => {
+      const el = document.getElementById("placementDiag");
+      el.textContent = "Measuring...";
+      let text;
+      try { text = await placementDiagnostics(); }
+      catch (e) { text = `Diagnostics failed: ${e.message}`; }
+      el.textContent = text;
+      // Clipboard is best-effort; the text is on screen regardless.
+      try { await navigator.clipboard.writeText(text); } catch (e) { /* shown */ }
+    });
+  }
+
   const backBtn = document.getElementById("alignToProjectorBtn");
   if (backBtn) {
     backBtn.addEventListener("click", async () => {
@@ -2214,6 +2208,85 @@ function describeTravel() {
   setStatus(
     travelling ? "Position sync PAUSED" : lastStatusText,
     travelling ? "warn" : lastStatusClass);
+}
+
+// Every number that turns a millimetre into a scene coordinate.
+//
+// Three separate models of this geometry have now been wrong, each
+// argued from assumptions about the setup rather than from the setup.
+// This reports what the arithmetic is ACTUALLY using -- the viewport,
+// the rect, the play area, and the scale each axis ends up with -- so
+// the next change can be derived instead of guessed. The ratio at the
+// bottom is the whole question: if the two axes disagree, a millimetre
+// across is not a millimetre down.
+async function placementDiagnostics() {
+  const out = [];
+  const add = (k, v) => out.push(`${k.padEnd(22)} ${v}`);
+  add("build", BUILD_ID.startsWith("__") ? "dev" : BUILD_ID.slice(0, 7));
+  add("anchor", positionAnchor);
+  add("sync view", String(syncViewActive));
+  add("play area mm", playAreaMm ? `${playAreaMm[0]} x ${playAreaMm[1]}` : "unknown");
+  if (playAreaMm) {
+    add("play area aspect", (playAreaMm[0] / playAreaMm[1]).toFixed(4));
+  }
+  let size = null, scale = null;
+  try {
+    [size, scale] = await Promise.all([
+      Promise.all([OBR.viewport.getWidth(), OBR.viewport.getHeight()]),
+      OBR.viewport.getScale(),
+    ]);
+  } catch (e) { /* reported as unknown below */ }
+  if (size) {
+    add("map viewport px", `${Math.round(size[0])} x ${Math.round(size[1])}`);
+    add("viewport aspect", (size[0] / size[1]).toFixed(4));
+  }
+  if (scale) add("viewport scale", scale.toFixed(6));
+  let vis = null;
+  try { vis = await visibleSceneRect(); } catch (e) { /* ignore */ }
+  if (vis) {
+    add("visible rect", `${vis.w.toFixed(1)} x ${vis.h.toFixed(1)} `
+                      + `at (${vis.x.toFixed(1)}, ${vis.y.toFixed(1)})`);
+    add("visible aspect", (vis.w / vis.h).toFixed(4));
+  }
+  if (projectorRect) {
+    const r = projectorRect;
+    add("stored projector rect", `${r.w.toFixed(1)} x ${r.h.toFixed(1)} `
+                               + `at (${r.x.toFixed(1)}, ${r.y.toFixed(1)})`);
+    add("stored aspect", (r.w / r.h).toFixed(4));
+  }
+  const ctx = anchorCtx;
+  if (ctx && ctx.mode === "projector" && ctx.rect) {
+    const sx = ctx.rect.w / ctx.widthMm, sy = ctx.rect.h / ctx.heightMm;
+    add("scene units per mm X", sx.toExponential(5));
+    add("scene units per mm Y", sy.toExponential(5));
+    add("Y/X ratio", (sy / sx).toFixed(5) + "   (1.0 = square)");
+  } else if (ctx && ctx.mode === "viewport") {
+    const sx = ctx.w / ctx.widthMm, sy = ctx.h / ctx.heightMm;
+    add("px per mm X", sx.toExponential(5));
+    add("px per mm Y", sy.toExponential(5));
+    add("Y/X ratio", (sy / sx).toFixed(5) + "   (1.0 = square)");
+  } else if (ctx) {
+    add("scene px per mm", String(ctx.pxPerMm));
+  } else {
+    add("anchor context", "not ready");
+  }
+  // Where the corners and centre of the play area actually land, which
+  // is the thing to compare against the table.
+  if (ctx && playAreaMm) {
+    const [wmm, hmm] = playAreaMm;
+    for (const [lbl, xm, ym] of [["top-left", 0, 0], ["centre", wmm / 2, hmm / 2],
+                                 ["bottom-right", wmm, hmm]]) {
+      const p = await mmToScene(xm, ym, ctx);
+      add(`maps ${lbl}`, `(${p.x.toFixed(1)}, ${p.y.toFixed(1)})`);
+    }
+  }
+  for (const pt of latestPhysicalTokens) {
+    const p = ctx ? await mmToScene(pt.x_mm, pt.y_mm, ctx) : null;
+    add(`marker ${pt.marker_id}`,
+        `${pt.x_mm.toFixed(1)}, ${pt.y_mm.toFixed(1)} mm`
+        + (p ? `  ->  scene (${p.x.toFixed(1)}, ${p.y.toFixed(1)})` : ""));
+  }
+  return out.join("\n");
 }
 
 function describeAnchor() {
