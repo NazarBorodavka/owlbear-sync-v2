@@ -68,15 +68,91 @@ function feedUrl() {
 function startFeed() { preview.src = feedUrl(); }
 const overlay = document.getElementById("overlay");
 const octx = overlay.getContext("2d");
-let corners = [];   // clicked points, in PREVIEW pixel space
+const previewWrap = document.getElementById("previewWrap");
 
-function resizeOverlay() {
-  overlay.width = preview.clientWidth;
-  overlay.height = preview.clientHeight;
+// Corners are stored in NATIVE CAMERA PIXELS, converted the moment they
+// are clicked rather than on the way out.
+//
+// They used to be kept in preview pixels and converted when Calibrate
+// was pressed, which meant their meaning depended on state that could
+// change in between -- and did, twice. Rotation would have been a third
+// way to do it: turn the view after clicking and the same numbers mean
+// somewhere else entirely. Converting at the click makes the stored
+// value independent of how the feed is displayed afterwards.
+let corners = [];
+
+// Display rotation, in degrees clockwise. VIEW ONLY -- it changes
+// nothing the tracker computes, which is why it lives in localStorage
+// and not in the calibration. The tracker's own frame is never turned.
+let previewRot = parseInt(localStorage.getItem("previewRotation") || "0", 10);
+if (![0, 90, 180, 270].includes(previewRot)) previewRot = 0;
+
+// Native pixel size of whatever view is showing, falling back to the
+// image itself until the server has reported one.
+function nativeSize() {
+  const src = previewSrc[previewView];
+  if (src && src[0] > 0 && src[1] > 0) return { w: src[0], h: src[1] };
+  if (preview.naturalWidth > 0) {
+    return { w: preview.naturalWidth, h: preview.naturalHeight };
+  }
+  return null;
+}
+
+// display (0..1) -> source (0..1). The inverse of the CSS rotation.
+function displayToSource(a, b) {
+  switch (previewRot) {
+    case 90:  return { u: b, v: 1 - a };
+    case 180: return { u: 1 - a, v: 1 - b };
+    case 270: return { u: 1 - b, v: a };
+    default:  return { u: a, v: b };
+  }
+}
+
+// source (0..1) -> display (0..1), for drawing a stored corner back.
+function sourceToDisplay(u, v) {
+  switch (previewRot) {
+    case 90:  return { a: 1 - v, b: u };
+    case 180: return { a: 1 - u, b: 1 - v };
+    case 270: return { a: v, b: 1 - u };
+    default:  return { a: u, b: v };
+  }
+}
+
+// Size the box for the rotated aspect, and the image so it fills it.
+//
+// A quarter turn swaps which source axis runs across the screen, so the
+// box has to reserve the INVERSE aspect ratio. CSS transforms do not
+// affect layout, so none of this happens on its own.
+function layoutPreview() {
+  const nat = nativeSize();
+  const boxW = previewWrap.clientWidth;
+  if (!nat || !(boxW > 0)) return;
+  const aspect = nat.w / nat.h;
+  const turned = previewRot === 90 || previewRot === 270;
+  const boxH = turned ? boxW * aspect : boxW / aspect;
+  previewWrap.style.height = `${Math.round(boxH)}px`;
+  // Pre-rotation width: for a quarter turn the image's width becomes the
+  // box's height, so it is sized against that instead.
+  const imgW = turned ? boxH : boxW;
+  preview.style.width = `${Math.round(imgW)}px`;
+  preview.style.height = "auto";
+  preview.style.transform =
+    `translate(-50%, -50%) rotate(${previewRot}deg)`;
+  overlay.width = Math.round(boxW);
+  overlay.height = Math.round(boxH);
   drawCorners();
 }
-window.addEventListener("resize", resizeOverlay);
-preview.addEventListener("load", resizeOverlay);
+
+function setRotation(deg) {
+  previewRot = ((deg % 360) + 360) % 360;
+  localStorage.setItem("previewRotation", String(previewRot));
+  const lbl = document.getElementById("rotateLabel");
+  if (lbl) lbl.textContent = `(${previewRot}\u00b0)`;
+  layoutPreview();
+}
+
+window.addEventListener("resize", layoutPreview);
+preview.addEventListener("load", layoutPreview);
 
 // Reflects the stored/pinned camera config. The URL itself is never
 // sent back by the server -- it normally embeds the camera login -- so
@@ -157,15 +233,19 @@ overlay.addEventListener("click", (e) => {
   // Only the full camera view carries play-area corners. The hint said
   // so and nothing enforced it, so corners could be clicked on the
   // RECTIFIED image -- coordinates in an image that is itself the output
-  // of the calibration being defined. The result is a valid-looking
-  // calibration of the wrong quadrilateral, and the only symptom is that
-  // the rectified view comes out skewed.
+  // of the calibration being defined.
   if (previewView !== "raw") return;
-  const rect = overlay.getBoundingClientRect();
-  const x = e.clientX - rect.left;
-  const y = e.clientY - rect.top;
+  const nat = nativeSize();
+  if (!nat) return;
+  const r = overlay.getBoundingClientRect();
+  // The overlay is never rotated, so its rect is its true box and this
+  // is a plain offset. Only the IMAGE under it turns.
+  const a = (e.clientX - r.left) / r.width;
+  const b = (e.clientY - r.top) / r.height;
+  if (!(a >= 0 && a <= 1 && b >= 0 && b <= 1)) return;
+  const { u, v } = displayToSource(a, b);
   if (corners.length >= 4) corners = [];
-  corners.push({ x, y });
+  corners.push({ x: u * nat.w, y: v * nat.h });
   cornersView = previewView;
   drawCorners();
 });
@@ -179,20 +259,28 @@ document.getElementById("resetCornersBtn").addEventListener("click", () => {
 function drawCorners() {
   octx.clearRect(0, 0, overlay.width, overlay.height);
   if (corners.length === 0) return;
+  const nat = nativeSize();
+  if (!nat) return;
+  // Stored natively, so they have to be put back through the same
+  // rotation the image is drawn with -- which is also why they stay put
+  // on the table when the view is turned.
+  const pts = corners.map((c) => {
+    const { a, b } = sourceToDisplay(c.x / nat.w, c.y / nat.h);
+    return { x: a * overlay.width, y: b * overlay.height };
+  });
   octx.strokeStyle = "#4a6fd4";
   octx.fillStyle = "#4a6fd4";
   octx.lineWidth = 2;
-  octx.beginPath();
-  corners.forEach((c, i) => {
+  pts.forEach((pt, i) => {
     octx.beginPath();
-    octx.arc(c.x, c.y, 5, 0, 2 * Math.PI);
+    octx.arc(pt.x, pt.y, 5, 0, 2 * Math.PI);
     octx.fill();
-    octx.fillText(String(i + 1), c.x + 8, c.y - 8);
+    octx.fillText(String(i + 1), pt.x + 8, pt.y - 8);
   });
-  if (corners.length === 4) {
+  if (pts.length === 4) {
     octx.beginPath();
-    octx.moveTo(corners[0].x, corners[0].y);
-    for (let i = 1; i < 4; i++) octx.lineTo(corners[i].x, corners[i].y);
+    octx.moveTo(pts[0].x, pts[0].y);
+    for (let i = 1; i < 4; i++) octx.lineTo(pts[i].x, pts[i].y);
     octx.closePath();
     octx.stroke();
   }
@@ -211,25 +299,9 @@ function drawCorners() {
 let previewSrc = {};   // view -> [native_w, native_h]
 
 function cornersToNative() {
-  // The view the corners were CLICKED in, not whichever one happens to
-  // be showing when Calibrate is pressed. Those are different the moment
-  // anyone clicks four corners on the full camera view and then switches
-  // to the rectified view to look at the result before committing --
-  // which is the obvious thing to do. The clicks were then scaled by the
-  // rectified view's source size (3168x1785) instead of the camera's
-  // (3840x2160) and sent as camera pixels: silently, with no error, and
-  // producing a play area that is simply the wrong quadrilateral.
-  const src = previewSrc[cornersView || previewView];
-  if (!src) {
-    // No reported source size yet: fall back to the old assumption
-    // rather than silently sending preview-space numbers.
-    const sx = preview.naturalWidth / preview.clientWidth;
-    const sy = preview.naturalHeight / preview.clientHeight;
-    return corners.map((c) => [c.x * sx, c.y * sy]);
-  }
-  const sx = src[0] / preview.clientWidth;
-  const sy = src[1] / preview.clientHeight;
-  return corners.map((c) => [c.x * sx, c.y * sy]);
+  // Already native: converted at the click, where the rotation and the
+  // view that gave them meaning were still the current ones.
+  return corners.map((c) => [c.x, c.y]);
 }
 
 // ---------------------------------------------------------------------
@@ -660,10 +732,21 @@ function setView(v) {
   viewHint.textContent = v === "raw"
     ? "Full camera view. Click the 4 play-area corners here (top-left, top-right, bottom-right, bottom-left)."
     : "Rectified view -- this is the image the tracker actually reads. Switch to full camera view to set the play area.";
+  // rect and raw are different native sizes, so the box has to be
+  // re-measured for the one now showing.
+  layoutPreview();
   if (preview.getAttribute("src")) startFeed();
 }
 viewRectBtn.addEventListener("click", () => setView("rect"));
 viewRawBtn.addEventListener("click", () => setView("raw"));
+
+const rotateBtn = document.getElementById("rotateBtn");
+if (rotateBtn) {
+  rotateBtn.addEventListener("click", () => setRotation(previewRot + 90));
+}
+// Apply whatever was stored, and label the button, before any frame
+// arrives -- otherwise the first frame lays out unrotated and jumps.
+setRotation(previewRot);
 overlayToggle.addEventListener("change", () => {
   previewOverlay = overlayToggle.checked;
   if (preview.getAttribute("src")) startFeed();
@@ -678,7 +761,16 @@ const diagLine = document.getElementById("diagLine");
 async function refreshDiag() {
   try {
     const t = await api("/api/tokens");
-    if (t.preview_src) previewSrc = t.preview_src;
+    if (t.preview_src) {
+      const had = previewSrc[previewView];
+      previewSrc = t.preview_src;
+      // Until this arrives nativeSize() is guessing from the <img>, so
+      // the first real answer may change the box's aspect.
+      const now = previewSrc[previewView];
+      if (!had || !now || had[0] !== now[0] || had[1] !== now[1]) {
+        layoutPreview();
+      }
+    }
     const ms = t.timing_ms || {};
     // Every stage, in pipeline order, INCLUDING the pre-pipeline ones.
     // Showing only detect/decode/track once made a deployed server look
