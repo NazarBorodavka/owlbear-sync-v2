@@ -29,6 +29,15 @@
       <p>The status bar at the top is green while the camera is connected,
       yellow if the camera dropped or position sync is paused, red if this
       panel cannot reach the tracker.</p>
+      <p>It also shows the delay it can measure, split in two.
+      <b>server</b> is how old a reading already was when it arrived --
+      the tracker's own frame cost, which only faster hardware or a
+      cheaper pipeline reduces. <b>smoothing</b> is how far behind the
+      animation deliberately runs so the token glides instead of
+      jumping; that is the price of interpolating at all. Camera
+      exposure, the camera's own buffering and Owlbear's propagation to
+      the projector are <i>not</i> included, because the browser cannot
+      see them.</p>
       <p>It shows two rates: the <b>camera</b> frame rate the tracker
       reports, and the rate samples are actually arriving <b>here</b>.
       They should match closely &mdash; this panel follows the tracker

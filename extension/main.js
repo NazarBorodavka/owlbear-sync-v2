@@ -52,16 +52,40 @@ const STREAM_WAIT_S = 5;
 // Fallback sample period, used only until two samples have arrived and
 // the real one can be measured.
 const DEFAULT_SAMPLE_MS = 100;
-// A leg is given slightly longer than the measured sample period.
+// Cubic-Hermite tangent limit, as a multiple of the leg's own
+// displacement. Keeps the curve MONOTONE: a tangent much larger than the
+// distance it has to cover makes the token sail past its target and come
+// back, which reads as a wobble. 3x is the limit where a decelerating
+// leg's derivative 3(t-1)^2 just stays non-negative; the test sweeps it
+// rather than taking that on trust.
+const TANGENT_CLAMP = 3.0;
+// How far past the end of a leg the token may keep coasting on its end
+// velocity, as a fraction of the leg, when the next sample is late.
 //
-// Sized exactly, any sample arriving even a millisecond late leaves the
-// token parked on the end of its leg until the next one lands -- a
-// micro-stall per sample, which at 10fps is a visible stutter rather
-// than a smooth glide. The tracker's frame period is not constant (it
-// moves with scene load), so "late" is the normal case, not the
-// exception. 20% headroom means the token is still travelling when the
-// next leg replaces it, at the cost of running about that much behind.
-const LEG_HEADROOM = 1.2;
+// This is the latency lever. Pure interpolation cannot be less than one
+// sample behind -- you cannot animate towards a position you have not
+// been told about yet. Continuing briefly along the velocity already
+// measured hides that lag instead of waiting it out, and self-corrects
+// on the next sample because that sample lays a leg from wherever the
+// token actually got to. Bounded so a token that genuinely stops dead
+// drifts by a fraction of one sample's travel, not indefinitely.
+const EXTRAPOLATE_FRAC = 0.5;
+// Clamps on the leg duration taken from decode timestamps, in case two
+// readings arrive with a nonsense gap (clock step, long occlusion).
+const MIN_LEG_MS = 40;
+const MAX_LEG_MS = 500;
+// Padding on the FALLBACK leg duration, used only when a reading
+// carries no decode timestamp (an older tracker).
+//
+// It was 1.2 when every leg was timed by guessing the sample period from
+// arrival times: sized exactly, any late sample left the token parked on
+// its endpoint, so it was padded to keep it moving. Both halves of that
+// are now handled better -- a real decode interval is not a guess, and
+// EXTRAPOLATE_FRAC covers a late sample by coasting rather than by
+// deliberately running slow. Padding every leg to hide lateness also
+// MEANT 20% more lag on every leg, which is the opposite of what is
+// wanted, so it is 1.0 now and only the fallback path sees it at all.
+const LEG_HEADROOM = 1.0;
 // While a token is moving, the deadband drops to this fraction of its
 // resting value. See acceptReading.
 const MOVING_DEADBAND_FRAC = 0.25;
@@ -296,6 +320,40 @@ async function onSceneReady() {
   describeProjector();
 }
 
+// Cubic Hermite along a leg, with bounded coasting past its end.
+//
+// p(t) = h00*p0 + h10*m0 + h01*p1 + h11*m1, the standard basis. The
+// tangents m0/m1 are displacements per unit t (already multiplied by the
+// duration), which is why they can be compared directly with the leg's
+// own displacement when clamping.
+function evalLeg(seg, now) {
+  const raw = (now - seg.startAt) / seg.durMs;
+  if (raw <= 0) return { x: seg.fromX, y: seg.fromY };
+
+  if (raw <= 1) {
+    const t = raw, t2 = t * t, t3 = t2 * t;
+    const h00 = 2 * t3 - 3 * t2 + 1;
+    const h10 = t3 - 2 * t2 + t;
+    const h01 = -2 * t3 + 3 * t2;
+    const h11 = t3 - t2;
+    return {
+      x: h00 * seg.fromX + h10 * seg.m0x + h01 * seg.toX + h11 * seg.m1x,
+      y: h00 * seg.fromY + h10 * seg.m0y + h01 * seg.toY + h11 * seg.m1y,
+    };
+  }
+
+  // Past the end, and the next sample has not arrived. Keep going along
+  // the end velocity for a bounded while rather than stopping dead: the
+  // mini is probably still moving, and stopping on every late sample is
+  // exactly the stutter this is meant to remove. m1 is the displacement
+  // per unit t at the end, so it IS the end velocity in those units.
+  const over = Math.min(raw - 1, EXTRAPOLATE_FRAC);
+  return {
+    x: seg.toX + seg.m1x * over,
+    y: seg.toY + seg.m1y * over,
+  };
+}
+
 function cacheItems(items) {
   sceneItemsCache = items;
   // Built once per change rather than scanned per lookup. pushTick needs
@@ -451,6 +509,9 @@ function stopPolling() {
   segment = {};
   motionState = {};
   lastReportedAt = {};
+  lastMeasuredAt = {};
+  renderVel = {};
+  lastRenderAt = {};
 }
 
 // One frame's worth of tracker data. Errors are handled by streamLoop,
@@ -465,11 +526,31 @@ async function onSample(data) {
   // this loop, not the camera -- and that was not previously
   // distinguishable from the panel.
   const arrHz = sampleIntervalMs ? (1000 / sampleIntervalMs) : 0;
+  // Server-side age of the reading we just received, in ms: how long
+  // after the camera measured a position the browser learned about it.
+  //
+  // Measured against the server's own clock on both ends (its frame
+  // timestamp minus the token's measured_at), so it needs no clock sync
+  // and includes the processing the server did. It does NOT include
+  // camera exposure, RTSP buffering, this network hop, or Owlbear's own
+  // propagation to the projector -- none of which the browser can see,
+  // so none of which this claims to measure.
+  if (typeof data.last_frame_time === "number" && latestPhysicalTokens.length) {
+    const freshest = Math.max(
+      ...latestPhysicalTokens.map((t) => t.measured_at || 0));
+    if (freshest > 0) {
+      const ageMs = (data.last_frame_time - freshest) * 1000;
+      if (ageMs >= 0 && ageMs < 5000) {
+        serverAgeMs = serverAgeMs ? 0.8 * serverAgeMs + 0.2 * ageMs : ageMs;
+      }
+    }
+  }
   setStatus(
     data.connected
       ? `Tracking (${latestPhysicalTokens.length} tokens, `
         + `${data.fps.toFixed(0)}fps camera`
-        + (arrHz ? `, ${arrHz.toFixed(0)}/s here` : "") + ")"
+        + (arrHz ? `, ${arrHz.toFixed(0)}/s here` : "")
+        + lagLabel() + ")"
       : "Camera disconnected",
     data.connected ? "ready" : "warn");
   autoMatchByName();
@@ -597,10 +678,23 @@ let pushTimer = null;
 // has run anywhere from 4 to 20fps across this project's life).
 let sampleIntervalMs = 0;
 let lastSampleAt = 0;
+// Smoothed server-side age of incoming readings; see onSample.
+let serverAgeMs = 0;
 // marker id -> { moving: bool, still: int } for the deadband hysteresis.
 let motionState = {};
 // marker id -> when the tracker last reported it at all, for pruning.
 let lastReportedAt = {};
+// marker id -> the measured_at of the last ACCEPTED reading, in the
+// server's clock. Differencing two of these gives the time the real mini
+// actually took to cover the distance between them, which is what the
+// animation is timed from.
+let lastMeasuredAt = {};
+// marker id -> {x, y} rendered velocity in mm per ms, by finite
+// difference. Carried into the next leg as its starting tangent so
+// motion is continuous across sample boundaries instead of restarting
+// from rest every leg.
+let renderVel = {};
+let lastRenderAt = {};
 // How long a marker must go unreported before its interpolation state is
 // forgotten. Comfortably longer than the occasional dropped frame.
 const STALE_MARKER_MS = 3000;
@@ -763,6 +857,9 @@ function updateTargets() {
     delete segment[key];
     delete motionState[key];
     delete lastReportedAt[key];
+    delete lastMeasuredAt[key];
+    delete renderVel[key];
+    delete lastRenderAt[key];
   }
 
   for (const pt of latestPhysicalTokens) {
@@ -796,12 +893,56 @@ function updateTargets() {
     const far = at && Math.hypot(pt.x_mm - at.x, pt.y_mm - at.y) > SNAP_MM;
     if (!at || far) {
       segment[key] = null;        // snap; pushTick handles the teleport
+      lastMeasuredAt[key] = pt.measured_at;
+      renderVel[key] = { x: 0, y: 0 };
     } else {
+      // Duration from the DECODE timestamps, not from arrival times.
+      //
+      // The real mini covered this distance in exactly the interval
+      // between the two measurements, so replaying it over that same
+      // interval reproduces the speed it was actually moved at -- which
+      // is the point. Arrival-time intervals would instead fold in
+      // camera cadence, server load and network jitter, none of which
+      // the hand knows about.
+      let durMs = (sampleIntervalMs || DEFAULT_SAMPLE_MS) * LEG_HEADROOM;
+      const prevMeas = lastMeasuredAt[key];
+      if (typeof pt.measured_at === "number" && typeof prevMeas === "number") {
+        const realMs = (pt.measured_at - prevMeas) * 1000;
+        if (realMs >= MIN_LEG_MS && realMs <= MAX_LEG_MS) durMs = realMs;
+        else if (realMs > MAX_LEG_MS) durMs = MAX_LEG_MS;
+      }
+      lastMeasuredAt[key] = pt.measured_at;
+
+      const dx = pt.x_mm - at.x, dy = pt.y_mm - at.y;
+      // End tangent = this leg's own average displacement. With the
+      // start tangent inherited below, a steady drag has both equal and
+      // the cubic collapses to a straight line at constant speed -- so
+      // a continuous drag does NOT pulse fast/slow at every sample
+      // boundary, which is what per-leg ease-in-and-out would do.
+      let m1x = dx, m1y = dy;
+      // Start tangent = the velocity actually on screen right now, so
+      // there is no discontinuity at the join. Zero when starting from
+      // rest, which is what produces the ease-IN; inherited mid-drag,
+      // which is what keeps it smooth; and it is what lets the leg
+      // after a stop ease OUT, since that leg has a small displacement
+      // and a non-zero entry speed.
+      const v = renderVel[key] || { x: 0, y: 0 };
+      let m0x = v.x * durMs, m0y = v.y * durMs;
+      // Monotonicity clamp: a tangent far longer than the displacement
+      // overshoots and comes back.
+      const dLen = Math.hypot(dx, dy);
+      const mLen = Math.hypot(m0x, m0y);
+      const maxLen = TANGENT_CLAMP * dLen;
+      if (mLen > maxLen && mLen > 1e-9) {
+        const k = maxLen / mLen;
+        m0x *= k; m0y *= k;
+      }
       segment[key] = {
         fromX: at.x, fromY: at.y,
         toX: pt.x_mm, toY: pt.y_mm,
+        m0x, m0y, m1x, m1y,
         startAt: performance.now(),
-        durMs: (sampleIntervalMs || DEFAULT_SAMPLE_MS) * LEG_HEADROOM,
+        durMs,
       };
     }
   }
@@ -881,14 +1022,24 @@ async function pushTick() {
       // there. (updateTargets clears the segment to request this.)
       cur = { x: tgt.x, y: tgt.y };
     } else {
-      // Constant speed along the current leg, clamped at both ends. At
-      // t = 1 the token is exactly on the last sample and stays there,
-      // so a late or dropped sample holds position rather than
-      // overshooting into a guess.
-      const t = Math.min(1, Math.max(0, (now - seg.startAt) / seg.durMs));
-      cur = { x: seg.fromX + (seg.toX - seg.fromX) * t,
-              y: seg.fromY + (seg.toY - seg.fromY) * t };
+      cur = evalLeg(seg, now);
     }
+    // Rendered velocity by finite difference, in mm/ms. This is what the
+    // next leg inherits as its starting tangent, and it is taken from
+    // what is actually on screen rather than from the data, so the join
+    // is continuous even when a sample was late or a leg was cut short.
+    const prevAt = lastRenderAt[key];
+    const prevPos = smoothMm[key];
+    if (prevPos && prevAt !== undefined && now > prevAt) {
+      const dt = now - prevAt;
+      const vx = (cur.x - prevPos.x) / dt;
+      const vy = (cur.y - prevPos.y) / dt;
+      const pv = renderVel[key] || { x: 0, y: 0 };
+      // Lightly smoothed: a single 30ms tick is a noisy velocity
+      // estimate, and the tangent it feeds should not jitter.
+      renderVel[key] = { x: 0.5 * pv.x + 0.5 * vx, y: 0.5 * pv.y + 0.5 * vy };
+    }
+    lastRenderAt[key] = now;
     smoothMm[key] = cur;
 
     const scenePoint = await mmToScene(cur.x, cur.y, anchorCtx);
@@ -1408,6 +1559,18 @@ function wireUi() {
     });
   }
   describeTravel();
+}
+
+// The two parts of the delay this code can actually measure: how old a
+// reading already was when it arrived, and how far behind the animation
+// deliberately runs. Shown separately because they have different cures
+// -- the first is the tracker's frame cost, the second is the price of
+// interpolating at all, and only the second is tunable here.
+function lagLabel() {
+  const parts = [];
+  if (serverAgeMs >= 1) parts.push(`${Math.round(serverAgeMs)}ms server`);
+  if (sampleIntervalMs >= 1) parts.push(`${Math.round(sampleIntervalMs)}ms smoothing`);
+  return parts.length ? `, lag ${parts.join(" + ")}` : "";
 }
 
 function describeDeadband() {

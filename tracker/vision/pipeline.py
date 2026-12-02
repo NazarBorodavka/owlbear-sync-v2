@@ -238,6 +238,15 @@ class Pipeline:
                 # so a consumer can tell the two apart. A consumer that
                 # only acts on real measurements should gate on this.
                 "coasting": t.misses > 0,
+                # Wall-clock time this position was actually MEASURED,
+                # not when it was sent. The consumer needs it to time its
+                # own animation: the real token covered this distance in
+                # (this measured_at - the previous one), so replaying it
+                # over that same interval reproduces the speed the mini
+                # was actually moved at. Guessing the interval from
+                # arrival times instead conflates camera cadence, server
+                # load and network jitter with how fast the hand moved.
+                "measured_at": t.last_meas_t,
                 # Whether the CODE was read for this position, as opposed
                 # to the ring being measured and the identity inherited
                 # from an earlier frame (motion tracking, see

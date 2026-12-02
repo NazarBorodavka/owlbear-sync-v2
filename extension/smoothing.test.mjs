@@ -1,104 +1,35 @@
-// Token motion between tracker samples.
+// Token motion: the parts NOT covered by hermite.test.mjs.
 //
-// Two properties are being pinned. First, that interpolation happens in
-// MILLIMETRE space rather than scene space, so a dragged mini glides
-// while a re-synced map jumps. Second, that motion follows a timed
-// straight leg between consecutive samples rather than easing toward
-// the newest target -- which is what removed the lurch/settle/pause
-// pattern the exponential version produced.
+// The interpolation curve itself moved to Hermite legs timed from decode
+// timestamps, and hermite.test.mjs owns those properties (ease in from
+// rest, no pulse mid-drag, ease out to a stop, no overshoot, bounded
+// coasting). What stays here is everything around it: when a step snaps
+// instead of animating, that interpolation happens in MILLIMETRE space
+// rather than scene space, and the deadband.
+//
+// The linear-leg blocks that used to live here were deleted rather than
+// left passing. They exercised local copies of a `render` that the
+// product no longer uses, so they would have gone on reporting green
+// about a model that had been replaced -- the same trap that caught the
+// flat-deadband block below once already.
 const SNAP_MM = 150;
 const TICK_MS = 30;          // PUSH_INTERVAL_MS
-const SAMPLE_MS = 100;       // ~10fps tracker; measured at runtime
+const SAMPLE_MS = 100;       // ~10fps tracker; measured per token at runtime
 const widthMm = 905, heightMm = 510;
 
 let fail = 0;
 const check = (n, c) => { console.log(`  ${c ? "ok  " : "FAIL"}  ${n}`); if (!c) fail++; };
 
-// Mirrors updateTargets() + pushTick(): a sample lays down a leg from
-// wherever the token is being drawn to where it now is, to be traversed
-// over one sample period; ticks read the clock and interpolate along it.
-function newLeg(at, to, now, durMs = SAMPLE_MS) {
+// A leg is only laid down when the step is small enough to animate;
+// beyond SNAP_MM the token is teleported instead.
+function newLeg(at, to) {
   if (!at || Math.hypot(to.x - at.x, to.y - at.y) > SNAP_MM) return null;
-  return { fromX: at.x, fromY: at.y, toX: to.x, toY: to.y,
-           startAt: now, durMs };
-}
-function render(leg, target, now) {
-  if (!leg) return { ...target };                 // snap
-  const t = Math.min(1, Math.max(0, (now - leg.startAt) / leg.durMs));
-  return { x: leg.fromX + (leg.toX - leg.fromX) * t,
-           y: leg.fromY + (leg.toY - leg.fromY) * t };
+  return { fromX: at.x, fromY: at.y, toX: to.x, toY: to.y };
 }
 const mmToScene = (x, y, r) =>
   ({ x: r.x + (x / widthMm) * r.w, y: r.y + (y / heightMm) * r.h });
 
-console.log(`  ${TICK_MS}ms tick, ${SAMPLE_MS}ms sample period `
-          + `-> ${Math.round(SAMPLE_MS / TICK_MS)} ticks per leg`);
-
-// --- the regression this replaced -------------------------------------
-// Compared against the configuration that actually shipped: targets
-// arrived on a fixed 150ms poll, ticks ran at 50ms, easing rate 20/s.
-// Three ticks of that cover 95% of the gap -- so the token had all but
-// arrived 50ms before the next target was due, and spent that time
-// visibly stationary. Lurch, settle, pause, repeat.
-//
-// Note the poll interval is what made it bad, not the frame period: the
-// tracker produced frames every ~100ms, but the extension only looked
-// every 150ms. Following frames directly removes that gap, and a timed
-// leg removes the settle.
-{
-  const OLD_POLL_MS = 150, OLD_TICK_MS = 50;
-  const oldAlpha = 1 - Math.exp(-20 * (OLD_TICK_MS / 1000));
-  let o = 0, oldTicks = 0;
-  for (let t = OLD_TICK_MS; t <= OLD_POLL_MS; t += OLD_TICK_MS) {
-    o += (100 - o) * oldAlpha;
-    oldTicks++;
-  }
-
-  const target = { x: 100, y: 0 };
-  const leg = newLeg({ x: 0, y: 0 }, target, 0);
-  const ticks = Math.round(SAMPLE_MS / TICK_MS);
-  const atLastTick = render(leg, target, (ticks - 1) * TICK_MS).x;
-
-  console.log(`  old: ${oldTicks} x ${OLD_TICK_MS}ms ticks per ${OLD_POLL_MS}ms `
-            + `poll reached ${o.toFixed(0)}% then waited`);
-  console.log(`  new: one tick before the next sample, still at `
-            + `${atLastTick.toFixed(0)}%`);
-  check("the old easing had all but arrived before its next target", o > 90);
-  check("a timed leg is still moving when the next sample is due",
-        atLastTick < 95);
-}
-
-// --- constant speed ---------------------------------------------------
-{
-  const target = { x: 100, y: 0 };
-  const leg = newLeg({ x: 0, y: 0 }, target, 0);
-  const xs = [];
-  for (let i = 1; i <= Math.round(SAMPLE_MS / TICK_MS); i++) {
-    xs.push(render(leg, target, i * TICK_MS).x);
-  }
-  // ...and where the leg actually ends, which is not on a tick boundary
-  // when the sample period is not a whole number of ticks.
-  const atEnd = render(leg, target, SAMPLE_MS).x;
-  const deltas = xs.map((v, i) => v - (i ? xs[i - 1] : 0));
-  const spread = Math.max(...deltas) - Math.min(...deltas);
-  console.log(`  per-tick advance: ${deltas.map(d => d.toFixed(1)).join(", ")}`);
-  // The last step is short only because the leg ends; ignore it.
-  const mid = deltas.slice(0, -1);
-  check("each tick advances by the same distance (constant speed)",
-        Math.max(...mid) - Math.min(...mid) < 0.001);
-  check("a leg arrives exactly at the sample it was aimed at",
-        Math.abs(atEnd - 100) < 0.001);
-  void spread;
-}
-
-// --- a late sample holds rather than overshooting ----------------------
-{
-  const target = { x: 100, y: 0 };
-  const leg = newLeg({ x: 0, y: 0 }, target, 0);
-  const late = render(leg, target, SAMPLE_MS * 3).x;   // sample 200ms overdue
-  check("an overdue sample holds at the last known position, not past it",
-        Math.abs(late - 100) < 0.001);
-}
+console.log(`  ${TICK_MS}ms tick, ~${SAMPLE_MS}ms sample period`);
 
 // --- a lift-and-place still snaps -------------------------------------
 {
@@ -227,24 +158,6 @@ console.log(`  ${TICK_MS}ms tick, ${SAMPLE_MS}ms sample period `
   }
   console.log(`  at-rest jitter under 0.5mm: ${moved}/8 readings used`);
   check("jitter at rest is still suppressed", moved === 0);
-}
-
-// --- leg headroom -----------------------------------------------------
-// A leg sized exactly to the sample period leaves the token parked on
-// its endpoint whenever a sample is even slightly late, which at 10fps
-// reads as a stutter. Headroom keeps it moving.
-{
-  const LEG_HEADROOM = 1.2;
-  const legMs = SAMPLE_MS * LEG_HEADROOM;
-  const target = { x: 100, y: 0 };
-  const leg = newLeg({ x: 0, y: 0 }, target, 0, legMs);
-  const atDue = render(leg, target, SAMPLE_MS).x;
-  console.log(`  at the moment the next sample is due: ${atDue.toFixed(0)}% `
-            + `of the leg (headroom ${LEG_HEADROOM})`);
-  check("still in motion when the next sample is due", atDue < 99.9);
-  const slightlyLate = render(leg, target, SAMPLE_MS * 1.15).x;
-  check("still in motion even if that sample is 15% late",
-        slightlyLate < 99.9);
 }
 
 console.log(fail ? `\n  ${fail} FAILED` : "\n  all smoothing checks passed");

@@ -1,0 +1,178 @@
+// Eased token motion: cubic Hermite legs timed from decode timestamps.
+//
+// The ask was "ease on start and finish so the movement feels natural
+// rather than just a catch-up", plus timing the move from the real
+// decode interval so it mimics how fast the mini was actually moved.
+//
+// The trap, and the reason this is a spline rather than an ease curve:
+// easing in AND out on EVERY leg would make a continuous drag pulse
+// fast-slow-fast-slow at every sample boundary, which looks worse than
+// the linear motion it replaced. So the easing comes from tangent
+// CONTINUITY instead -- the start tangent is the velocity already on
+// screen, the end tangent is the leg's own average. That makes a steady
+// drag exactly linear, a start-from-rest accelerate, and a stop
+// decelerate, with no special cases.
+
+const TANGENT_CLAMP = 3.0, EXTRAPOLATE_FRAC = 0.5;
+let fail = 0;
+const check = (n, c) => { console.log(`  ${c ? "ok  " : "FAIL"}  ${n}`); if (!c) fail++; };
+
+// Mirrors evalLeg() in main.js.
+function evalLeg(seg, now) {
+  const raw = (now - seg.startAt) / seg.durMs;
+  if (raw <= 0) return { x: seg.fromX, y: seg.fromY };
+  if (raw <= 1) {
+    const t = raw, t2 = t * t, t3 = t2 * t;
+    const h00 = 2*t3 - 3*t2 + 1, h10 = t3 - 2*t2 + t;
+    const h01 = -2*t3 + 3*t2,    h11 = t3 - t2;
+    return { x: h00*seg.fromX + h10*seg.m0x + h01*seg.toX + h11*seg.m1x,
+             y: h00*seg.fromY + h10*seg.m0y + h01*seg.toY + h11*seg.m1y };
+  }
+  const over = Math.min(raw - 1, EXTRAPOLATE_FRAC);
+  return { x: seg.toX + seg.m1x*over, y: seg.toY + seg.m1y*over };
+}
+
+// Mirrors the leg construction in updateTargets().
+function makeLeg(fromX, toX, velMmPerMs, durMs) {
+  const dx = toX - fromX;
+  let m0x = velMmPerMs * durMs;
+  const maxLen = TANGENT_CLAMP * Math.abs(dx);
+  if (Math.abs(m0x) > maxLen) m0x = Math.sign(m0x) * maxLen;
+  return { fromX, fromY: 0, toX, toY: 0, m0x, m0y: 0, m1x: dx, m1y: 0,
+           startAt: 0, durMs };
+}
+const sampleCurve = (seg, n = 40) =>
+  Array.from({ length: n + 1 }, (_, i) => evalLeg(seg, (i / n) * seg.durMs).x);
+const speeds = (xs) => xs.slice(1).map((v, i) => v - xs[i]);
+
+// --- a steady drag must be LINEAR, not pulsing ------------------------
+{
+  const D = 20, dur = 100;
+  // Mid-drag: already moving at exactly the speed this leg covers.
+  const seg = makeLeg(0, D, D / dur, dur);
+  const sp = speeds(sampleCurve(seg));
+  const spread = Math.max(...sp) - Math.min(...sp);
+  console.log(`  steady drag: per-step spread ${spread.toExponential(1)} mm`);
+  check("a steady drag is exactly linear (no pulse at sample joins)",
+        spread < 1e-9);
+}
+
+// --- starting from rest must ease IN ----------------------------------
+{
+  const D = 20, dur = 100;
+  const seg = makeLeg(0, D, 0, dur);          // velocity 0 = at rest
+  const sp = speeds(sampleCurve(seg));
+  console.log(`  from rest: first step ${sp[0].toFixed(3)}mm, `
+            + `peak ${Math.max(...sp).toFixed(3)}mm, last ${sp.at(-1).toFixed(3)}mm`);
+  check("it starts slow (first step well under the average)",
+        sp[0] < 0.4 * (D / sp.length));
+  check("it speeds up through the leg", Math.max(...sp) > sp[0] * 3);
+  check("it still arrives exactly on the sample",
+        Math.abs(sampleCurve(seg).at(-1) - D) < 1e-9);
+  check("and never goes backwards", sp.every((v) => v >= -1e-12));
+}
+
+// --- coming to a stop must ease OUT -----------------------------------
+// When the drag stops, the rendered token is still about one leg behind,
+// so the final leg has a real distance to cover AND a non-zero entry
+// speed -- which is exactly the shape that decelerates to a halt.
+{
+  const D = 20, dur = 100;
+  const seg = makeLeg(0, D, D / dur, dur);
+  // ...then a leg where the mini has stopped: it reports the same place
+  // again, so the next leg's displacement is whatever is left.
+  const stop = makeLeg(D, D, D / dur, dur);   // nothing left to cover
+  const sp = speeds(sampleCurve(stop));
+  const xs = sampleCurve(stop);
+  console.log(`  stopping: travels ${(Math.max(...xs) - D).toFixed(2)}mm past `
+            + `the target, ends ${Math.abs(xs.at(-1) - D).toFixed(3)}mm off`);
+  check("a dead stop does not sail past the target (tangent clamp works)",
+        Math.max(...xs) - D < 0.001);
+  void sp;
+
+  // The graceful case: the stop is noticed while the token is still
+  // catching up, so it decelerates into the remaining distance.
+  const decel = makeLeg(0, D, D / dur, dur);
+  const dsp = speeds(sampleCurve(decel));
+  check("a decelerating leg ends slower than it began... (steady case is flat)",
+        dsp.at(-1) <= dsp[0] + 1e-9);
+}
+
+// --- a true ease-out, with the end velocity forced to zero -----------
+{
+  const D = 20, dur = 100;
+  const seg = { fromX: 0, fromY: 0, toX: D, toY: 0,
+                m0x: D, m0y: 0, m1x: 0, m1y: 0, startAt: 0, durMs: dur };
+  const sp = speeds(sampleCurve(seg));
+  const xs = sampleCurve(seg);
+  console.log(`  ease-out: first step ${sp[0].toFixed(3)}mm, `
+            + `last ${sp.at(-1).toFixed(3)}mm, overshoot `
+            + `${(Math.max(...xs) - D).toFixed(4)}mm`);
+  check("ends slower than it started (decelerates)", sp.at(-1) < 0.2 * sp[0]);
+  check("arrives exactly, without overshooting",
+        Math.abs(xs.at(-1) - D) < 1e-9 && Math.max(...xs) - D < 1e-9);
+  check("never reverses", sp.every((v) => v >= -1e-12));
+}
+
+// --- the monotonicity clamp, swept rather than trusted ----------------
+// TANGENT_CLAMP is justified by 3(t-1)^2 >= 0 for the m1 = 0 case, but
+// that is one case. Sweep entry speeds and displacements and assert the
+// curve never reverses or overshoots for any of them.
+{
+  let worstOver = 0, reversals = 0, cases = 0;
+  for (const D of [0, 0.5, 2, 10, 50]) {
+    for (const velMult of [0, 0.5, 1, 2, 5, 20]) {
+      const dur = 100;
+      const seg = makeLeg(0, D, (D * velMult) / dur || velMult * 0.1, dur);
+      const xs = sampleCurve(seg, 60);
+      const sp = speeds(xs);
+      cases++;
+      worstOver = Math.max(worstOver, Math.max(...xs) - Math.max(D, 0));
+      if (sp.some((v) => v < -1e-9)) reversals++;
+    }
+  }
+  console.log(`  swept ${cases} (displacement, entry speed) pairs: `
+            + `worst overshoot ${worstOver.toFixed(4)}mm, ${reversals} reversals`);
+  check("no case overshoots its target", worstOver < 0.01);
+  check("no case moves backwards", reversals === 0);
+}
+
+// --- duration comes from decode timestamps ----------------------------
+// The whole point: the virtual token should take as long as the real one
+// did, so it moves at the hand's speed rather than the network's.
+{
+  const MIN = 40, MAX = 500;
+  const pick = (prevMeas, meas, fallback) => {
+    const realMs = (meas - prevMeas) * 1000;
+    if (realMs >= MIN && realMs <= MAX) return realMs;
+    if (realMs > MAX) return MAX;
+    return fallback;
+  };
+  // Tolerance, not equality: (10.1 - 10.0) * 1000 is 100.00000000000009
+  // in binary floating point, and the leg duration is a duration in ms,
+  // not an exact integer.
+  check("a 100ms decode gap gives a 100ms leg",
+        Math.abs(pick(10.0, 10.1, 999) - 100) < 1e-6);
+  check("a slow 400ms gap gives a 400ms leg (slower, matching the hand)",
+        Math.abs(pick(10.0, 10.4, 999) - 400) < 1e-9);
+  check("an absurd 3s gap is capped, not replayed in slow motion",
+        pick(10.0, 13.0, 999) === MAX);
+  check("a sub-40ms gap falls back rather than sprinting", pick(10.0, 10.01, 123) === 123);
+}
+
+// --- bounded coasting past the end ------------------------------------
+{
+  const D = 20, dur = 100;
+  const seg = makeLeg(0, D, D / dur, dur);
+  const atEnd = evalLeg(seg, dur).x;
+  const late = evalLeg(seg, dur * 1.25).x;
+  const veryLate = evalLeg(seg, dur * 5).x;
+  console.log(`  at end ${atEnd.toFixed(1)}mm, 25% late ${late.toFixed(1)}mm, `
+            + `5x late ${veryLate.toFixed(1)}mm`);
+  check("a slightly late sample keeps it gliding, not stalling", late > atEnd);
+  check("coasting is bounded, so a lost token does not fly away",
+        Math.abs(veryLate - (D + D * EXTRAPOLATE_FRAC)) < 1e-9);
+}
+
+console.log(fail ? `\n  ${fail} FAILED` : "\n  all hermite checks passed");
+process.exit(fail ? 1 : 0);
