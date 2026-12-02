@@ -27,6 +27,15 @@ EXTENSION_DIR = os.path.join(os.path.dirname(BASE_DIR), "extension")
 auth = HTTPBasicAuth()
 
 
+def _cv2_threads():
+    """OpenCV's thread count, or None if cv2 is unavailable."""
+    try:
+        import cv2
+        return cv2.getNumThreads()
+    except Exception:
+        return None
+
+
 def create_app(data_dir=None, users=None):
     """Flask application factory, not a module-level singleton.
 
@@ -181,6 +190,17 @@ def _register_routes(app):
                 "n_chips": meta["n_chips"],
                 "n_ids": meta["n_ids"],
                 "worst_crosscorrelation": meta["worst_pairwise_crosscorrelation"],
+            },
+            # How much CPU this process can actually see, and how much of
+            # it OpenCV will use. Reserving cores for the container is one
+            # of the few levers left on frame time, and without this
+            # there is no way to confirm the reservation arrived -- a
+            # container limited to two cores looks exactly like a slow
+            # machine from the outside. Measured: the rectify stage scales
+            # 3.6x from one core to eight, so this number matters.
+            "cpu": {
+                "cores_visible": os.cpu_count(),
+                "cv2_threads": _cv2_threads(),
             },
         })
 

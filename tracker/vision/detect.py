@@ -79,25 +79,48 @@ except ImportError:          # pragma: no cover - exercised by env, not tests
 
 
 def sobel(img):
+    """Image gradients, in float32 and WITHOUT the /8 normalisation.
+
+    Two deliberate departures from the textbook form, both measured on
+    real frames, and both safe only because every use of these gradients
+    is scale-invariant -- see vote_centers, which is the single caller:
+    the threshold is a fraction of the magnitude's own maximum, the vote
+    direction divides the magnitude out, and find_peaks thresholds on a
+    fraction of the accumulator's own maximum. A constant factor cancels
+    in all three.
+
+    float32 rather than float64: OpenCV's SIMD paths favour 32F, and it
+    halves the bytes moved through a bandwidth-bound operation. The /8
+    is dropped because scaling two full images to undo something that
+    cancels is two pointless passes over 5MB each.
+
+    Together with cv2.magnitude below this took the gradient+magnitude
+    work from 7.37ms to 2.71ms per frame at the live vote resolution --
+    and vote_centers was HALF of detect, which in turn is the largest
+    stage on the deployed server. Checked for exactness rather than
+    assumed: across 30 frames the peaks found were 120 matched, 0
+    unmatched, with a position shift of 0.000px at median, p95 and max.
+    """
     if _cv2 is not None:
-        # cv2's ksize=3 kernel is the same [[-1,0,1],[-2,0,2],[-1,0,1]]
-        # UNNORMALISED, hence the /8 to match the numpy path exactly.
-        img = np.ascontiguousarray(img, dtype=np.float64)
-        gx = _cv2.Sobel(img, _cv2.CV_64F, 1, 0, ksize=3,
-                        borderType=_cv2.BORDER_REPLICATE) / 8.0
-        gy = _cv2.Sobel(img, _cv2.CV_64F, 0, 1, ksize=3,
-                        borderType=_cv2.BORDER_REPLICATE) / 8.0
+        img = np.ascontiguousarray(img, dtype=np.float32)
+        gx = _cv2.Sobel(img, _cv2.CV_32F, 1, 0, ksize=3,
+                        borderType=_cv2.BORDER_REPLICATE)
+        gy = _cv2.Sobel(img, _cv2.CV_32F, 0, 1, ksize=3,
+                        borderType=_cv2.BORDER_REPLICATE)
         return gx, gy
-    kx = np.array([[-1., 0., 1.], [-2., 0., 2.], [-1., 0., 1.]]) / 8.0
-    p = np.pad(img, 1, mode='edge')
-    gx = np.zeros_like(img)
-    gy = np.zeros_like(img)
+    # Pure-numpy fallback, matching the above including the missing /8.
+    kx = np.array([[-1., 0., 1.], [-2., 0., 2.], [-1., 0., 1.]],
+                  dtype=np.float32)
+    src = np.asarray(img, dtype=np.float32)
+    p = np.pad(src, 1, mode='edge')
+    gx = np.zeros_like(src)
+    gy = np.zeros_like(src)
     for i in range(3):
         for j in range(3):
             if kx[i, j]:
-                gx += kx[i, j] * p[i:i + img.shape[0], j:j + img.shape[1]]
+                gx += kx[i, j] * p[i:i + src.shape[0], j:j + src.shape[1]]
             if kx[j, i]:
-                gy += kx[j, i] * p[i:i + img.shape[0], j:j + img.shape[1]]
+                gy += kx[j, i] * p[i:i + src.shape[0], j:j + src.shape[1]]
     return gx, gy
 
 
@@ -149,16 +172,26 @@ def vote_centers(img, r_px, grad_thresh_rel=0.25, polarity=+1):
     toward the centre.
     """
     gx, gy = sobel(img)
-    mag = np.hypot(gx, gy)
+    # cv2.magnitude where available: threaded, and the single largest
+    # line in this function before it was changed (3.49ms of 7.37ms).
+    # np.hypot is the fallback and gives the same answer.
+    mag = (_cv2.magnitude(gx, gy) if _cv2 is not None
+           else np.hypot(gx, gy))
     mmax = mag.max()
     if mmax <= 0:
         return np.zeros_like(img)
     ys, xs = np.nonzero(mag >= grad_thresh_rel * mmax)
     if len(xs) == 0:
         return np.zeros_like(img)
-    m = mag[ys, xs]
-    cx = np.round(xs + polarity * r_px * gx[ys, xs] / m).astype(np.intp)
-    cy = np.round(ys + polarity * r_px * gy[ys, xs] / m).astype(np.intp)
+    # Promoted to float64 for the vote arithmetic: the gradients are
+    # float32 now, and this rounds to an integer pixel, so the few extra
+    # bits are what keep the chosen pixel identical to before rather
+    # than occasionally landing one over.
+    m = mag[ys, xs].astype(np.float64)
+    gxs = gx[ys, xs].astype(np.float64)
+    gys = gy[ys, xs].astype(np.float64)
+    cx = np.round(xs + polarity * r_px * gxs / m).astype(np.intp)
+    cy = np.round(ys + polarity * r_px * gys / m).astype(np.intp)
     h, w = img.shape
     ok = (cx >= 0) & (cx < w) & (cy >= 0) & (cy < h)
     # bincount rather than np.add.at: identical result, ~10x faster,
