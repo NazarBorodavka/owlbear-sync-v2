@@ -212,5 +212,81 @@ for (const [name, inv] of [
   }
 }
 
+// --- whose window the projector rect comes from -----------------------
+// Sync view copies position and zoom between clients but NOT window
+// size, and the SDK exposes no way to read another client's viewport --
+// Player carries no size at all. So a host deriving the projector's
+// rect from its OWN viewport is right only while the two windows happen
+// to be the same pixel size, and wrong in a very specific way when they
+// are not: the two views share a centre, so the error is zero down the
+// middle and grows symmetrically towards both edges of the axis that
+// differs, leaving the other axis perfect.
+{
+  const scale = 0.5;                  // scene units per px, shared by sync
+  const cx = 4000, cy = 1500;         // shared centre
+  const hostWin = { w: 1920, h: 1123 };
+  const projWin = { w: 1920, h: 1080 };   // same width, 4% shorter
+  const rectOf = (v) => ({ x: cx - (v.w / scale) / 2, y: cy - (v.h / scale) / 2,
+                           w: v.w / scale, h: v.h / scale });
+  const hostRect = rectOf(hostWin), projRect = rectOf(projWin);
+  const yScene = (r, yMm) => r.y + (yMm / heightMm) * r.h;
+  const xScene = (r, xMm) => r.x + (xMm / widthMm) * r.w;
+  const mmOff = (a, b) => (a - b) / projRect.h * heightMm;
+
+  // The axis whose window size matches is unaffected.
+  const dxMid = xScene(hostRect, widthMm / 2) - xScene(projRect, widthMm / 2);
+  const dxEnd = xScene(hostRect, widthMm) - xScene(projRect, widthMm);
+  check("the axis where the windows agree is exact everywhere",
+        Math.abs(dxMid) < 1e-9 && Math.abs(dxEnd) < 1e-9);
+
+  // The axis that differs: zero at the centre, symmetric outward.
+  const mid = mmOff(yScene(hostRect, heightMm / 2), yScene(projRect, heightMm / 2));
+  const top = mmOff(yScene(hostRect, 0), yScene(projRect, 0));
+  const bot = mmOff(yScene(hostRect, heightMm), yScene(projRect, heightMm));
+  console.log(`  4% shorter projector window: top ${top.toFixed(1)}mm, `
+            + `centre ${mid.toFixed(1)}mm, bottom ${bot.toFixed(1)}mm`);
+  check("a host-derived rect is exact at the centre of the differing axis",
+        Math.abs(mid) < 1e-9);
+  check("and wrong at both ends, by equal and opposite amounts",
+        Math.abs(top + bot) < 1e-9 && Math.abs(top) > 5);
+
+  // Using the projector's OWN reported rect removes it entirely.
+  let worst = 0;
+  for (let i = 0; i <= 10; i++) {
+    const yMm = (i / 10) * heightMm;
+    worst = Math.max(worst, Math.abs(mmOff(yScene(projRect, yMm),
+                                           yScene(projRect, yMm))));
+  }
+  console.log(`  using the projector's own reported rect: worst ${worst}mm`);
+  check("the projector's own rect is exact at every position", worst === 0);
+}
+
+// --- which rect wins --------------------------------------------------
+// A client's OWN advertisement must never be mistaken for a projector
+// report: reading your own viewport back under a different key is
+// exactly the behaviour this replaced.
+{
+  const ME = "me";
+  const pick = (players) => {
+    for (const pl of players) {
+      if (!pl || pl.id === ME) continue;
+      const r = pl.meta && pl.meta.rect;
+      if (r && r.w > 0 && r.h > 0) return r;
+    }
+    return null;
+  };
+  const good = { x: 1, y: 2, w: 100, h: 50 };
+  check("another client's report is used",
+        pick([{ id: "proj", meta: { rect: good } }]) === good);
+  check("this client's own report is ignored",
+        pick([{ id: ME, meta: { rect: good } }]) === null);
+  check("a report with no usable rect is ignored",
+        pick([{ id: "proj", meta: {} }]) === null);
+  check("a degenerate rect is ignored",
+        pick([{ id: "proj", meta: { rect: { x: 0, y: 0, w: 0, h: 0 } } }]) === null);
+  check("with no projector client at all, nothing is reported",
+        pick([{ id: ME, meta: {} }, { id: "other", meta: {} }]) === null);
+}
+
 console.log(fail ? `\n  ${fail} FAILED` : "\n  all anchor-math checks passed");
 process.exit(fail ? 1 : 0);

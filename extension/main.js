@@ -173,6 +173,16 @@ let playAreaMm = null;
 // client, not of the shared scene. Storing it in the scene would make the
 // host and the projector overwrite each other's choice.
 let positionAnchor = localStorage.getItem("positionAnchor") || "scene";
+// This machine drives the projector: report what it shows, and do NOT
+// push token positions. Per machine, like positionAnchor above, because
+// it describes which screen this computer drives. Declared here rather
+// than beside the projector code because pushPositions reads it, and
+// OBR.onReady may fire before a later declaration has run.
+let isProjectorClient = localStorage.getItem("isProjectorClient") === "1";
+// The rect most recently advertised by a projector client, if any.
+let reportedProjectorRect = null;
+let _lastPublishedRect = null;
+let _publishTimer = null;
 // Travel Mode: while true, positions are not pushed to the scene at all.
 // Deliberately NOT persisted -- leaving it on across a reload would look
 // exactly like a broken tracker, and it is meant to be held briefly while
@@ -804,9 +814,9 @@ async function refreshAnchorContext() {
     if (positionAnchor === "projector") {
       // While sync view is on the projector IS this view, so read it
       // live; otherwise use the rect frozen when sync stopped.
-      const rect = syncViewActive ? await visibleSceneRect() : projectorRect;
+      const rect = await resolveProjectorRect();
       if (!rect) { anchorCtx = null; return; }
-      if (syncViewActive) {
+      if (syncViewActive && !reportedProjectorRect) {
         // Keep the stored rect current the whole time sync is live, so
         // that turning sync off leaves a usable calibration behind
         // whether or not the off-transition event is seen. Writing it to
@@ -1276,7 +1286,11 @@ async function pushTick() {
   // only once per 150ms poll made following a moving map visibly choppy.
   // This runs at tick rate instead, and is the only SDK read in the hot
   // path.
-  if (anchorCtx.mode === "projector" && syncViewActive
+  if (anchorCtx.mode === "projector" && reportedProjectorRect) {
+    // A projector client is reporting, so there is nothing to re-derive:
+    // its advertisement arrives on party changes and is already current.
+    anchorCtx.rect = reportedProjectorRect;
+  } else if (anchorCtx.mode === "projector" && syncViewActive
       && !_rectRefreshInFlight
       && (now - _lastRectRefreshAt) >= RECT_REFRESH_MS) {
     _rectRefreshInFlight = true;
@@ -1509,6 +1523,10 @@ function startPushLoop() {
 }
 
 async function pushPositions() {
+  // A projector client reports its view and nothing else. Two clients
+  // both writing positions would fight over the same tokens, and this
+  // one exists to be looked at, not to drive.
+  if (isProjectorClient) return;
   if (travelling) return;
   updateTargets();
   await refreshAnchorContext();
@@ -1663,6 +1681,75 @@ async function runAutoZoomFromPlayArea(statusEl) {
 // ---------------------------------------------------------------------
 const PROJECTOR_RECT_KEY = "com.physicaltokentracker/projectorRect";
 
+// Where a projector client advertises what it is actually showing.
+//
+// The host cannot work this out for itself. Sync view copies position
+// and zoom between clients but NOT window size, and the SDK exposes no
+// way to read another client's viewport -- Player carries id,
+// connectionId, role, selection, name, color, syncView and metadata,
+// and nothing about its window. So a host deriving the projector's rect
+// from its OWN viewport is right only while the two windows happen to
+// be the same pixel size.
+//
+// Measured on this table: same width, ~4% difference in height, which
+// put every token's vertical position out by up to a centimetre -- zero
+// at the middle of the short side and growing symmetrically towards
+// both edges, because the two views share a centre and differ only in
+// how far they reach from it.
+//
+// Player metadata is the one channel that crosses clients, so the
+// projector publishes its OWN visible rect here and the host uses it
+// verbatim. Publishing the rect rather than the pixel size is
+// deliberate: a rect needs no assumption about whether sync matches
+// centres or corners, nor that the zoom is identical. It is simply what
+// that client can see.
+const PROJECTOR_CLIENT_KEY = "com.physicaltokentracker/projectorClient";
+// How often a projector client re-publishes. Each write is a network
+// round trip, so this is not the animation rate -- the view only moves
+// when someone pans, and the host interpolates between whatever it has.
+const PROJECTOR_PUBLISH_MS = 200;
+// Below this, a change is not worth a write.
+const PROJECTOR_RECT_EPS = 0.5;
+
+function rectsDiffer(a, b) {
+  if (!a || !b) return true;
+  return Math.abs(a.x - b.x) > PROJECTOR_RECT_EPS
+      || Math.abs(a.y - b.y) > PROJECTOR_RECT_EPS
+      || Math.abs(a.w - b.w) > PROJECTOR_RECT_EPS
+      || Math.abs(a.h - b.h) > PROJECTOR_RECT_EPS;
+}
+
+async function publishProjectorRect() {
+  if (!isProjectorClient) return;
+  let rect = null;
+  try { rect = await visibleSceneRect(); } catch (e) { return; }
+  if (!rect || !rectsDiffer(rect, _lastPublishedRect)) return;
+  _lastPublishedRect = rect;
+  try {
+    await OBR.player.setMetadata({
+      [PROJECTOR_CLIENT_KEY]: { rect, at: Date.now() },
+    });
+  } catch (e) {
+    console.error("Could not advertise the projector view:", e);
+  }
+}
+
+function startProjectorPublishing() {
+  if (_publishTimer) return;
+  _publishTimer = setInterval(() => {
+    publishProjectorRect().catch(() => {});
+  }, PROJECTOR_PUBLISH_MS);
+}
+
+function stopProjectorPublishing() {
+  if (_publishTimer) { clearInterval(_publishTimer); _publishTimer = null; }
+  _lastPublishedRect = null;
+  // Withdraw the advertisement, so a host does not go on trusting a
+  // rect from a client that has stopped being the projector.
+  OBR.player.setMetadata({ [PROJECTOR_CLIENT_KEY]: undefined })
+    .catch(() => {});
+}
+
 // The scene rectangle currently visible in THIS client's viewport,
 // obtained by asking the SDK to convert the two screen corners rather
 // than by reconstructing the transform from getPosition()/getScale().
@@ -1757,6 +1844,38 @@ async function visibleSceneRect() {
   return rect;
 }
 
+// Pick up a projector client's advertised rect, if one is present.
+//
+// Only OTHER clients are considered. This machine's own advertisement is
+// in the same party metadata, and trusting it here would simply be the
+// old behaviour wearing a new key -- a host reading its own viewport
+// back and calling it the projector's.
+function readReportedProjectorRect(players) {
+  if (!Array.isArray(players)) return;
+  let found = null;
+  for (const pl of players) {
+    if (!pl || pl.id === OBR.player.id) continue;
+    const adv = pl.metadata && pl.metadata[PROJECTOR_CLIENT_KEY];
+    const r = adv && adv.rect;
+    if (r && r.w > 0 && r.h > 0) { found = r; break; }
+  }
+  const had = Boolean(reportedProjectorRect);
+  reportedProjectorRect = found;
+  if (had !== Boolean(found)) describeProjector();
+}
+
+// The rect to place tokens against, best source first.
+//
+// A projector client's own report beats anything derived here, because
+// it is the only one that accounts for that window's size. Falling back
+// to this client's viewport is correct only when the two windows match,
+// which is why it is the fallback and not the rule.
+async function resolveProjectorRect() {
+  if (reportedProjectorRect) return reportedProjectorRect;
+  if (syncViewActive) return await visibleSceneRect();
+  return projectorRect;
+}
+
 async function captureProjectorRect(reason) {
   const rect = await visibleSceneRect();
   if (!rect) return false;
@@ -1818,6 +1937,7 @@ function watchSyncView() {
   });
   OBR.party.onChange((players) => {
     _syncOthers = Array.isArray(players) && players.some((pl) => pl.syncView);
+    readReportedProjectorRect(players);
     onSyncFlagsChanged();
   });
   Promise.all([
@@ -1827,6 +1947,7 @@ function watchSyncView() {
     _syncMine = Boolean(mine);
     _syncOthers = players.some((pl) => pl.syncView);
     syncViewActive = Boolean(_syncMine || _syncOthers);
+    readReportedProjectorRect(players);
     describeProjector();
   });
 }
@@ -1938,9 +2059,39 @@ async function alignThisViewToProjector(statusEl) {
       + `the projector's -- the two are not aligned.`;
 }
 
+function setProjectorClient(on) {
+  isProjectorClient = Boolean(on);
+  localStorage.setItem("isProjectorClient", isProjectorClient ? "1" : "0");
+  if (isProjectorClient) {
+    // Hand back anything this client was holding before it stops
+    // pushing, or the tokens stay under a dead local override.
+    closeAllInteractions();
+    startProjectorPublishing();
+    publishProjectorRect().catch(() => {});
+  } else {
+    stopProjectorPublishing();
+  }
+  describeProjector();
+  describeAnchor();
+}
+
 function describeProjector(reason) {
   const el = document.getElementById("projectorStatus");
   if (!el) return;
+  if (isProjectorClient) {
+    el.textContent = "This screen is the PROJECTOR. It reports the view it "
+      + "is showing and does not move tokens. Run the panel on the machine "
+      + "that does the moving as well.";
+    return;
+  }
+  if (reportedProjectorRect) {
+    const r = reportedProjectorRect;
+    el.textContent = `Using the projector's OWN reported view: `
+      + `${r.w.toFixed(0)}x${r.h.toFixed(0)} scene units at `
+      + `(${r.x.toFixed(0)}, ${r.y.toFixed(0)}). Exact -- it accounts for `
+      + `that window's size, which this one cannot see.`;
+    return;
+  }
   if (syncViewActive) {
     el.textContent = "Sync view is ON -- the projector mirrors this view, "
       + "so projector anchoring tracks it live.";
@@ -2012,6 +2163,17 @@ function wireUi() {
         syncBtn.disabled = false;
       }
     });
+  }
+
+  const projClientEl = document.getElementById("projectorClient");
+  if (projClientEl) {
+    projClientEl.checked = isProjectorClient;
+    projClientEl.addEventListener("change", () => {
+      setProjectorClient(projClientEl.checked);
+    });
+    // Apply the stored choice: a client reloaded as the projector must
+    // start advertising again without being re-ticked.
+    if (isProjectorClient) setProjectorClient(true);
   }
 
   const backBtn = document.getElementById("alignToProjectorBtn");

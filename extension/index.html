@@ -121,6 +121,10 @@
 
   <section class="panel">
     <h3>Projector View</h3>
+    <label class="radio-row">
+      <input type="checkbox" id="projectorClient" />
+      <b>This screen IS the projector</b>
+    </label>
     <button id="syncProjectorBtn">Sync projector to this view</button>
     <button id="alignToProjectorBtn">Take this view back to the projector</button>
     <p id="projectorStatus" class="hint"></p>
@@ -155,11 +159,22 @@
       the old view, and tokens land in the wrong place. Use the button
       above instead; it does the same thing and keeps the two in
       step.</p>
-      <p class="caution">Sync view copies position and zoom between
-      clients but not window size, so if the projector window is a
-      different pixel size from this one it covers a slightly different
-      area. For an exact fit, run this panel on the projector
-      machine.</p>
+      <p><b>This screen IS the projector</b> &mdash; tick it on the
+      machine driving the projector, and leave it off everywhere else.
+      That client then reports the rectangle it is actually showing, and
+      the client doing the moving uses that instead of guessing from its
+      own window. It does not move tokens itself, so it will not fight
+      the one that does.</p>
+      <p class="caution">Without it, sync view copies position and zoom
+      between clients but <i>not window size</i>, and nothing in Owlbear
+      lets one client read another's window. So a panel on a different
+      machine assumes the projector's window matches its own. If it does
+      not, tokens land wrong along whichever axis differs &mdash;
+      perfectly aligned down the middle and drifting further out towards
+      both edges, since the two views share a centre and differ only in
+      how far they reach from it. Measured here: a 4% difference in
+      height put tokens up to a centimetre out vertically while
+      horizontal stayed perfect.</p>
     </details>
   </section>
 
